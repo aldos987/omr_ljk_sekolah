@@ -198,7 +198,8 @@ def grade_table_exam(
     has_header_row=True,
     has_no_col=True,
     threshold_cross=0.14,
-    points_per_question=None
+    points_per_question=None,
+    sensitivity="high"
 ):
     """
     Mengoreksi LJK Format Tabel Bergaris (seperti format SAS/PAS 2 kolom PG + Essay)
@@ -219,8 +220,16 @@ def grade_table_exam(
     total_grid_rows = rows_per_table + (1 if has_header_row else 0)
     total_grid_cols = num_options + (1 if has_no_col else 0)
 
-    # 1. Temukan blok-blok tabel pilihan ganda
-    table_blocks = find_table_blocks(image, expected_tables=num_tables)
+    # Normalisasi kontras otomatis (p2-p98 -> 0-255) agar foto redup & coretan sangat tipis tetap tajam
+    g0 = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    p2, p98 = np.percentile(g0, (2, 98))
+    if (p98 - p2) > 5.0:
+        proc_image = np.clip((image.astype("float32") - p2) / float(p98 - p2) * 255.0, 0, 255).astype("uint8")
+    else:
+        proc_image = image.copy()
+
+    # 1. Temukan blok-blok tabel pilihan ganda pada citra yang sudah dinormalisasi
+    table_blocks = find_table_blocks(proc_image, expected_tables=num_tables)
 
     annotated = image.copy()
     student_answers = {}
@@ -237,13 +246,13 @@ def grade_table_exam(
     q_num = 1
     for t_idx, block in enumerate(table_blocks):
         quad = block["quad"]
-        warped_table, M = warp_table(image, quad, target_w=target_w, target_h=target_h)
+        warped_table, M = warp_table(proc_image, quad, target_w=target_w, target_h=target_h)
         M_inv = np.linalg.inv(M)
 
         gray_t = cv2.cvtColor(warped_table, cv2.COLOR_BGR2GRAY)
         blur_t = cv2.GaussianBlur(gray_t, (3, 3), 0)
 
-        # Threshold adaptif untuk memisahkan tulisan/garis dari kertas
+        # Threshold adaptif untuk memisahkan garis tabel
         thresh_t = cv2.adaptiveThreshold(
             blur_t, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 19, 8
         )
@@ -257,12 +266,29 @@ def grade_table_exam(
         y_lines = detect_grid_lines_1d(h_lines_t, axis=1, expected_count=total_grid_rows, total_len=target_h)
         x_lines = detect_grid_lines_1d(v_lines_t, axis=0, expected_count=total_grid_cols, total_len=target_w)
 
-        # Estimasi warna kertas lokal dengan median blur besar (100% kebal bayangan/pencahayaan tidak rata)
-        bg = cv2.medianBlur(gray_t, 31)
-        diff_dark = np.clip(bg.astype("float32") - gray_t.astype("float32"), 0.0, 255.0)
-        # Pembobotan non-linear: hanya piksel tinta yang jauh lebih gelap dari kertas lokal (> 45)
-        # sehingga tanda silang pulpen (X) jauh lebih dominan dibanding huruf cetak tipis 'A'-'E'
-        excess_ink = np.maximum(diff_dark - 45.0, 0.0) ** 1.5
+        # Estimasi warna kertas lokal dengan median blur besar (kebal bayangan & foto redup)
+        bg = cv2.medianBlur(gray_t, 31).astype("float32")
+        diff_dark = np.clip(bg - gray_t.astype("float32"), 0.0, 255.0)
+
+        # Atur ambang sensitivitas deteksi coretan tipis
+        if sensitivity == "high":
+            dark_cutoff = 35.0
+            min_top_score = 3.5
+            min_ratio_med = 1.28
+            min_delta_med = 1.5
+        elif sensitivity == "strict":
+            dark_cutoff = 50.0
+            min_top_score = 7.0
+            min_ratio_med = 1.50
+            min_delta_med = 3.5
+        else:  # normal
+            dark_cutoff = 42.0
+            min_top_score = 5.0
+            min_ratio_med = 1.38
+            min_delta_med = 2.5
+
+        # Pembobotan non-linear pada piksel tinta di atas cutoff
+        excess_ink = np.maximum(diff_dark - dark_cutoff, 0.0) ** 1.5
 
         start_row = 1 if has_header_row else 0
         start_col = 1 if has_no_col else 0
@@ -303,16 +329,19 @@ def grade_table_exam(
             ratio_to_med = top_score / max(median_score, 1.0)
             second_ratio_to_med = second_score / max(median_score, 1.0)
 
-            # Syarat terdeteksi disilang:
-            # Skor kegelapan minimal >= 6.0 dan minimal 1.45x di atas median baris (baseline huruf cetak)
-            is_marked = (top_score >= 6.0 and ratio_to_med >= 1.45 and (top_score - median_score) >= 3.0)
+            # Deteksi coretan (termasuk coretan sangat tipis yang menonjol di atas 4 kotak kosong lainnya)
+            is_marked = (
+                top_score >= min_top_score
+                and ratio_to_med >= min_ratio_med
+                and (top_score - median_score) >= min_delta_med
+            )
 
             if is_marked:
-                # Cek jawaban ganda (2 kotak sama-sama disilang sangat kuat & hampir setara)
+                # Cek jawaban ganda (hanya jika 2 kotak sama-sama disilang kuat & hampir setara)
                 if (
-                    second_score >= 10.0
-                    and second_ratio_to_med >= 1.80
-                    and second_score >= top_score * 0.80
+                    second_score >= max(min_top_score * 2.2, 8.0)
+                    and second_ratio_to_med >= 1.75
+                    and second_score >= top_score * 0.85
                 ):
                     detected_ans = "DOUBLE"
                 else:

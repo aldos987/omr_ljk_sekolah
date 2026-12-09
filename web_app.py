@@ -445,18 +445,27 @@ HTML_TEMPLATE = """
                             <div class="form-text">Bisa pilih banyak foto sekaligus (.jpg / .png)</div>
                         </div>
 
-                        <!-- PENGATURAN PENSKORAN -->
-                        <div class="col-md-6">
+                        <!-- PENGATURAN PENSKORAN & SENSITIVITAS -->
+                        <div class="col-md-4">
                             <label class="form-label fw-bold text-primary">Sistem Penskoran Nilai PG</label>
                             <select class="form-select" name="scoring_mode" id="scoringMode" onchange="toggleScoringInput()">
-                                <option value="per_soal" {% if last_scoring_mode != 'skala_100' %}selected{% endif %}>Poin per Soal Benar (Contoh: 1 soal = 2 poin)</option>
+                                <option value="per_soal" {% if last_scoring_mode != 'skala_100' %}selected{% endif %}>Poin per Soal Benar (Contoh: 2 poin/soal)</option>
                                 <option value="skala_100" {% if last_scoring_mode == 'skala_100' %}selected{% endif %}>Skala Penuh 0 - 100 Otomatis</option>
                             </select>
                         </div>
-                        <div class="col-md-6" id="poinPerSoalWrap">
+                        <div class="col-md-4" id="poinPerSoalWrap">
                             <label class="form-label fw-bold text-primary">Poin per 1 Soal Benar</label>
                             <input type="number" step="0.1" min="0.1" max="100" class="form-control fw-bold" name="points_per_question" value="{{ last_points or '2' }}">
-                            <div class="form-text">Default: <b>2 poin/soal</b> (30 soal benar semua = 60 poin). Bisa diubah bebas.</div>
+                            <div class="form-text">Default: <b>2 poin/soal</b> (30 soal = 60 poin).</div>
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label fw-bold text-success">Sensitivitas Coretan Tipis</label>
+                            <select class="form-select" name="sensitivity">
+                                <option value="high" {% if last_sensitivity != 'normal' and last_sensitivity != 'strict' %}selected{% endif %}>Tinggi - Peka Coretan Tipis (Rekomendasi)</option>
+                                <option value="normal" {% if last_sensitivity == 'normal' %}selected{% endif %}>Normal (Standar)</option>
+                                <option value="strict" {% if last_sensitivity == 'strict' %}selected{% endif %}>Ketat (Hanya Coretan Tebal)</option>
+                            </select>
+                            <div class="form-text">Mode <b>Tinggi</b> membaca silangan pensil/pulpen tipis.</div>
                         </div>
                         <div class="col-md-12">
                             <div class="d-flex justify-content-between align-items-center mb-1">
@@ -877,6 +886,9 @@ def grade_batch():
     num_tables = int(request.form.get("num_tables", 2))
     table_options = int(request.form.get("table_options", 5))
     scoring_mode = request.form.get("scoring_mode", "per_soal").strip()
+    sensitivity = request.form.get("sensitivity", "high").strip().lower()
+    if sensitivity not in ["high", "normal", "strict"]:
+        sensitivity = "high"
     raw_points = request.form.get("points_per_question", "2").strip()
     try:
         points_val = float(raw_points) if scoring_mode == "per_soal" else None
@@ -950,12 +962,14 @@ def grade_batch():
                     total_questions=table_questions,
                     num_tables=num_tables,
                     num_options=table_options,
-                    points_per_question=points_val
+                    points_per_question=points_val,
+                    sensitivity=sensitivity
                 )
             else:
+                marker_thresh = 0.12 if sensitivity == "high" else (0.20 if sensitivity == "strict" else 0.16)
                 markers = find_corner_markers(image)
                 warped = calibrate_and_warp(image, markers, config, target_width=1240)
-                result = grade_exam(warped, config, answer_key, points_per_question=points_val)
+                result = grade_exam(warped, config, answer_key, threshold_cross=marker_thresh, points_per_question=points_val)
 
             id_crop_name = f"id_{base_name}.png"
             cv2.imwrite(os.path.join(crop_dir, id_crop_name), result["identity_crop"])
@@ -1019,7 +1033,8 @@ def grade_batch():
         last_mode=ljk_mode,
         last_answer_keys=raw_keys,
         last_scoring_mode=scoring_mode,
-        last_points=raw_points
+        last_points=raw_points,
+        last_sensitivity=sensitivity
     )
 
 @app.route("/download-excel")
