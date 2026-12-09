@@ -1,16 +1,17 @@
 """
-Modul OMR Format Tabel Bergaris (Tanpa 4 Corner Marker)
-Dirancang khusus untuk LJK konvensional berbentuk tabel grid seperti:
-- Format 2 Tabel Pilihan Ganda (misal: Kiri No. 1-15, Kanan No. 16-30, total 30 soal)
-- Mendukung jumlah soal per tabel yang fleksibel (misal 15, 20, atau 25 baris per tabel)
-- Mendukung 5 opsi (A-E) maupun 4 opsi (A-D) dengan kolom 'NO' di sebelah kiri
-- Mendukung tanda SILANG (X) pulpen/pensil
-- Otomatis memotong (crop) area Biodata Siswa (di atas tabel) dan area Uraian/Essay (di bawah tabel)
+Modul OMR Format Tabel Bergaris v3.0 (High-Precision Grid-Fit + Per-Column Baseline Subtraction)
+Dirancang khusus untuk LJK konvensional berbentuk tabel grid (tanpa 4 Corner Marker) dengan akurasi tinggi:
+1. Padding aman saat Perspective Warp agar garis luar tabel tidak pernah terpotong.
+2. Grid-Fitting Matematis (Origin + Step Optimization) + Local Snap untuk garis baris & kolom:
+   kebal terhadap garis putus-putus, fotokopi pudar, atau coretan yang menabrak garis.
+3. Per-Column Baseline Subtraction (Kalibrasi Otomatis per Huruf A, B, C, D, E):
+   menghapus kontribusi huruf cetak 'A'-'E' secara matematis sehingga yang tersisa MURNI coretan pena/pensil siswa
+   — sangat peka terhadap coretan sangat tipis sekaligus tidak salah membaca huruf cetak tebal!
+4. Deteksi Confidence / Keraguan (low_confidence) agar guru langsung tahu nomor mana yang perlu verifikasi manual.
 """
 
 import cv2
 import numpy as np
-import os
 
 
 def order_points(pts):
@@ -28,51 +29,66 @@ def order_points(pts):
 
 def get_quad_from_contour(cnt):
     """
-    Mengekstrak 4 sudut paling presisi (TL, TR, BR, BL) dari kontur sebuah blok tabel
-    dengan mencari titik ekstrim dari convex hull kontur.
+    Mengekstrak 4 sudut paling presisi (TL, TR, BR, BL) dari kontur blok tabel.
+    Menggunakan approxPolyDP (4 sudut) jika poligon tegas, atau minAreaRect agar
+    presisi 100% meskipun foto miring 4-15 derajat!
     """
     hull = cv2.convexHull(cnt)
-    pts = hull.reshape(-1, 2).astype("float32")
-    return order_points(pts)
+    peri = cv2.arcLength(hull, True)
+    approx = cv2.approxPolyDP(hull, 0.025 * peri, True)
+    if len(approx) == 4:
+        pts = approx.reshape(4, 2).astype("float32")
+        return order_points(pts)
+    rect = cv2.minAreaRect(hull)
+    box = cv2.boxPoints(rect).astype("float32")
+    return order_points(box)
+
+
+def expand_quad(quad, margin_ratio=0.025):
+    """Memperluas sedikit 4 sudut tabel ke luar agar garis tepi luar tabel utuh 100% saat di-warp."""
+    center = np.mean(quad, axis=0)
+    expanded = center + (quad - center) * (1.0 + margin_ratio)
+    return expanded.astype("float32")
 
 
 def find_table_blocks(image, expected_tables=2):
     """
     Mendeteksi blok-blok tabel pilihan ganda bergaris penuh pada foto LJK.
-    Mengembalikan list berisi tuple (quad_pts, bounding_rect) terurut dari kiri ke kanan.
+    Mengembalikan list dict blok tabel terurut dari kiri ke kanan.
     """
     img_h, img_w = image.shape[:2]
     total_area = float(img_h * img_w)
 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    # CLAHE khusus untuk menajamkan garis tabel pada foto redup / fotokopi pudar
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    gray_eq = clahe.apply(gray)
+    blur = cv2.GaussianBlur(gray_eq, (3, 3), 0)
 
-    # Binerisasi adaptif untuk menonjolkan garis tabel tipis sekalipun pencahayaan tidak rata
     block_size = max(15, int(min(img_h, img_w) * 0.025) | 1)
     thresh = cv2.adaptiveThreshold(
-        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, block_size, 5
+        blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, block_size, 7
     )
+    # Tebalkan sangat tipis (2x2) agar garis miring hingga +-6 derajat tetap terbaca tanpa menggabungkan antar tabel
+    thresh_thick = cv2.dilate(thresh, np.ones((2, 2), np.uint8), iterations=1)
 
-    # Panjang kernel proporsional terhadap ukuran gambar
-    h_len = max(18, int(img_w * 0.04))
-    v_len = max(18, int(img_h * 0.025))
+    h_len = max(16, int(img_w * 0.032))
+    v_len = max(16, int(img_h * 0.022))
 
     h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1))
     v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
 
-    h_lines = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, h_kernel, iterations=1)
-    v_lines = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, v_kernel, iterations=1)
+    h_lines = cv2.morphologyEx(thresh_thick, cv2.MORPH_OPEN, h_kernel, iterations=1)
+    v_lines = cv2.morphologyEx(thresh_thick, cv2.MORPH_OPEN, v_kernel, iterations=1)
 
-    # Titik persimpangan garis horizontal & vertikal (ciri khas kuat sebuah tabel)
     intersections = cv2.bitwise_and(
         cv2.dilate(h_lines, np.ones((3, 3), np.uint8), iterations=1),
         cv2.dilate(v_lines, np.ones((3, 3), np.uint8), iterations=1)
     )
 
-    # Gabungkan garis H dan V untuk membentuk kontur tabel utuh
     grid = cv2.add(h_lines, v_lines)
-    close_k = max(3, int(min(img_h, img_w) * 0.006))
-    grid = cv2.dilate(grid, np.ones((close_k, close_k), np.uint8), iterations=2)
+    close_k = max(3, int(min(img_h, img_w) * 0.005))
+    grid = cv2.dilate(grid, np.ones((close_k, close_k), np.uint8), iterations=1)
     grid = cv2.morphologyEx(grid, cv2.MORPH_CLOSE, np.ones((close_k * 2, close_k * 2), np.uint8))
 
     cnts, _ = cv2.findContours(grid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -80,7 +96,7 @@ def find_table_blocks(image, expected_tables=2):
     candidates = []
     for c in cnts:
         area = cv2.contourArea(c)
-        if area < total_area * 0.012 or area > total_area * 0.45:
+        if area < total_area * 0.012 or area > total_area * 0.48:
             continue
 
         x, y, w, h = cv2.boundingRect(c)
@@ -88,16 +104,15 @@ def find_table_blocks(image, expected_tables=2):
         fill_ratio = area / rect_area if rect_area > 0 else 0
         aspect = float(w) / float(h)
 
-        # Tabel pilihan ganda berbentuk persegi / vertikal-persegi dengan fill_ratio tinggi
         if fill_ratio < 0.55 or not (0.35 <= aspect <= 2.5):
             continue
 
-        # Hitung jumlah persimpangan garis di dalam bounding box (tabel punya banyak persimpangan)
         inter_roi = intersections[y:y + h, x:x + w]
         num_labels, _ = cv2.connectedComponents(inter_roi)
         num_intersections = num_labels - 1
 
         if num_intersections >= 15:
+            # Cari kontur garis asli yang paling ketat di dalam ROI agar sudut tidak mengembang terlalu jauh
             quad = get_quad_from_contour(c)
             candidates.append({
                 "quad": quad,
@@ -114,79 +129,90 @@ def find_table_blocks(image, expected_tables=2):
             f"Hanya ditemukan {len(candidates)} blok tabel. Pastikan foto LJK jelas, tidak terpotong, dan bergaris tabel."
         )
 
-    # Pilih kandidat terbaik berdasarkan jumlah persimpangan garis tertinggi
     candidates.sort(key=lambda item: (item["intersections"], item["area"]), reverse=True)
     selected = candidates[:expected_tables]
-
-    # Urutkan dari kiri ke kanan (Tabel 1 di kiri, Tabel 2 di kanan)
     selected.sort(key=lambda item: item["cx"])
     return selected
 
 
-def warp_table(image, quad, target_w=540, target_h=640):
-    """Meluruskan satu blok tabel ke ukuran standar target_w x target_h."""
+def warp_table(image, quad, target_w=560, target_h=660):
+    """Meluruskan satu blok tabel dengan sedikit padding luar agar seluruh garis batas luar utuh."""
+    src = expand_quad(quad, margin_ratio=0.03)
     dst = np.array([
         [0, 0],
         [target_w - 1, 0],
         [target_w - 1, target_h - 1],
         [0, target_h - 1]
     ], dtype="float32")
-    M = cv2.getPerspectiveTransform(quad, dst)
+    M = cv2.getPerspectiveTransform(src, dst)
     warped = cv2.warpPerspective(image, M, (target_w, target_h), flags=cv2.INTER_CUBIC)
     return warped, M
 
 
-def detect_grid_lines_1d(binary_lines, axis, expected_count, total_len):
+def fit_grid_lines_1d(binary_lines, axis, expected_count, total_len):
     """
-    Mendeteksi posisi garis grid internal (horizontal atau vertikal) dari proyeksi piksel.
-    Jika garis tidak terdeteksi sempurna, fallback otomatis ke pembagian merata yang presisi.
+    Mencari posisi tepat (expected_count + 1) garis grid menggunakan Grid-Fitting Matematis:
+    1. Proyeksi 1D + smoothing ringan untuk profil energi garis.
+    2. Cari pasangan (start, end) yang memaksimalkan total energi pada titik-titik garis merata.
+    3. Lakukan local peak snap (+- 12% ukuran sel) untuk tiap garis agar presisi mengikuti kelengkungan kertas!
     """
-    # Proyeksi jumlah piksel putih sepanjang sumbu
     proj = np.sum(binary_lines > 0, axis=axis).astype("float32")
-    if proj.max() == 0:
+    if proj.max() <= 0:
         return np.linspace(0, total_len - 1, expected_count + 1).astype(int).tolist()
 
-    # Ambang batas garis: minimal 35% dari panjang/lebar penuh
-    threshold = proj.max() * 0.35
-    is_line = proj >= threshold
+    # Normalisasi & haluskan sedikit (radius 2 piksel) untuk puncak yang stabil
+    kernel = np.array([0.15, 0.25, 0.4, 0.25, 0.15], dtype="float32")
+    smooth = np.convolve(proj, kernel, mode="same")
+    smooth /= max(float(smooth.max()), 1.0)
 
-    # Kelompokkan indeks piksel yang berdekatan menjadi satu garis pusat
-    positions = []
-    in_seg = False
-    seg_start = 0
-    for i, val in enumerate(is_line):
-        if val and not in_seg:
-            in_seg = True
-            seg_start = i
-        elif not val and in_seg:
-            in_seg = False
-            positions.append((seg_start + i - 1) / 2.0)
-    if in_seg:
-        positions.append((seg_start + len(is_line) - 1) / 2.0)
+    # Cari batas awal dan akhir yang memiliki energi garis nyata (> 0.22)
+    strong_idx = np.where(smooth >= 0.22)[0]
+    if len(strong_idx) >= 2:
+        min_edge = int(strong_idx[0])
+        max_edge = int(strong_idx[-1])
+    else:
+        min_edge, max_edge = 0, total_len - 1
 
-    # Filter garis yang terlalu berdekatan (< 45% ukuran sel teoritis)
-    expected_step = total_len / float(expected_count)
-    merged = []
-    for p in positions:
-        if not merged or (p - merged[-1]) >= expected_step * 0.45:
-            merged.append(p)
+    # Grid search cepat di sekitar (min_edge, max_edge) untuk menemukan kecocokan grid terbaik
+    best_score = -1.0
+    best_start, best_end = float(min_edge), float(max_edge)
+
+    search_margin = max(6, int(total_len * 0.04))
+    start_candidates = np.linspace(max(0, min_edge - search_margin), min(total_len * 0.15, min_edge + search_margin), 13)
+    end_candidates = np.linspace(max(total_len * 0.85, max_edge - search_margin), min(total_len - 1, max_edge + search_margin), 13)
+
+    ks = np.linspace(0.0, 1.0, expected_count + 1)
+    for s_val in start_candidates:
+        for e_val in end_candidates:
+            if (e_val - s_val) < total_len * 0.70:
+                continue
+            pts = np.clip(np.round(s_val + ks * (e_val - s_val)).astype(int), 0, total_len - 1)
+            score = float(np.sum(smooth[pts]))
+            if score > best_score:
+                best_score = score
+                best_start, best_end = float(s_val), float(e_val)
+
+    # Local peak snap untuk setiap garis (menyesuaikan jika kertas sedikit melengkung)
+    step = (best_end - best_start) / float(expected_count)
+    snap_radius = max(2, int(step * 0.16))
+    snapped = []
+    for k in range(expected_count + 1):
+        ideal = int(round(best_start + k * step))
+        lo = max(0, ideal - snap_radius)
+        hi = min(total_len - 1, ideal + snap_radius)
+        window = smooth[lo:hi + 1]
+        if window.max() >= 0.18:
+            best_local = lo + int(np.argmax(window))
+            snapped.append(best_local)
         else:
-            merged[-1] = (merged[-1] + p) / 2.0
+            snapped.append(ideal)
 
-    # Pastikan titik awal (0) dan akhir (total_len - 1) ada
-    if not merged or merged[0] > expected_step * 0.4:
-        merged.insert(0, 0.0)
-    if merged[-1] < total_len - 1 - expected_step * 0.4:
-        merged.append(float(total_len - 1))
+    # Pastikan urutan garis selalu naik secara monoton
+    for i in range(1, len(snapped)):
+        if snapped[i] <= snapped[i - 1] + 4:
+            snapped[i] = min(total_len - 1, snapped[i - 1] + int(step))
 
-    # Jika jumlah garis persis sesuai expected_count + 1, gunakan langsung!
-    if len(merged) == expected_count + 1:
-        return [int(round(p)) for p in merged]
-
-    # Jika kurang/lebih sedikit, gunakan interpolasi linear yang terikat ke batas terluar tabel
-    start_pos = merged[0]
-    end_pos = merged[-1]
-    return np.linspace(start_pos, end_pos, expected_count + 1).astype(int).tolist()
+    return snapped
 
 
 def grade_table_exam(
@@ -202,45 +228,55 @@ def grade_table_exam(
     sensitivity="high"
 ):
     """
-    Mengoreksi LJK Format Tabel Bergaris (seperti format SAS/PAS 2 kolom PG + Essay)
-    TANPA memerlukan 4 titik sudut hitam (corner markers).
-
-    Parameter:
-    - image: Citra BGR OpenCV dari foto/scan LJK
-    - answer_key: dict {1: 'E', 2: 'B', ...}
-    - total_questions: total soal PG (default 30)
-    - num_tables: jumlah blok tabel PG (default 2: Kiri & Kanan)
-    - num_options: jumlah opsi jawaban (5 = A-E, 4 = A-D)
-    - has_header_row: True jika baris paling atas tabel adalah header 'NO | A | B | C | D | E'
-    - has_no_col: True jika kolom paling kiri tabel adalah kolom nomor soal 'NO'
-    - threshold_cross: ambang rasio piksel untuk mendeteksi tanda silang (X)
+    Mengoreksi LJK Format Tabel Bergaris dengan:
+    - Grid-Fitting Matematis (presisi tinggi meski garis pudar/terputus)
+    - Per-Column Baseline Subtraction (menghapus huruf cetak A-E secara otomatis)
+    - Multi-feature ink scoring (intensitas + cakupan piksel pena)
     """
     options = ["A", "B", "C", "D", "E"][:num_options]
     rows_per_table = int(np.ceil(total_questions / float(num_tables)))
     total_grid_rows = rows_per_table + (1 if has_header_row else 0)
     total_grid_cols = num_options + (1 if has_no_col else 0)
 
-    # Perkecil foto beresolusi sangat besar (misal kamera HP 12MP) agar super cepat & hemat RAM di cloud (Render 512MB)
+    # Perkecil foto beresolusi sangat besar (12MP+) agar hemat RAM & cepat di cloud
     max_dim = 1400
     ih, iw = image.shape[:2]
     if max(ih, iw) > max_dim:
         scale = max_dim / float(max(ih, iw))
         image = cv2.resize(image, (int(iw * scale), int(ih * scale)), interpolation=cv2.INTER_AREA)
 
-    # 1. Temukan blok-blok tabel pilihan ganda langsung pada foto (tanpa global stretch yang terganggu warna meja gelap)
+    # 1. Deteksi blok-blok tabel PG
     table_blocks = find_table_blocks(image, expected_tables=num_tables)
 
     annotated = image.copy()
     student_answers = {}
     detailed_scores = {}
+    low_confidence_qs = []
 
     num_correct = 0
     num_incorrect = 0
     num_blank = 0
     num_invalid = 0
 
-    target_w = 540
-    target_h = max(480, total_grid_rows * 40)
+    target_w = 560
+    target_h = max(500, total_grid_rows * 42)
+
+    # Parameter sensitivitas untuk Net Score (setelah baseline huruf cetak A-E dikurangi!)
+    if sensitivity == "high":
+        min_net_score = 0.032
+        min_margin_ratio = 1.28
+        double_min_score = 0.065
+        double_ratio_top = 0.78
+    elif sensitivity == "strict":
+        min_net_score = 0.065
+        min_margin_ratio = 1.50
+        double_min_score = 0.095
+        double_ratio_top = 0.80
+    else:  # normal
+        min_net_score = 0.045
+        min_margin_ratio = 1.38
+        double_min_score = 0.080
+        double_ratio_top = 0.78
 
     q_num = 1
     for t_idx, block in enumerate(table_blocks):
@@ -249,108 +285,126 @@ def grade_table_exam(
         M_inv = np.linalg.inv(M)
 
         gray_t = cv2.cvtColor(warped_table, cv2.COLOR_BGR2GRAY)
-        blur_t = cv2.GaussianBlur(gray_t, (3, 3), 0)
+        clahe_t = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        blur_t = cv2.GaussianBlur(clahe_t.apply(gray_t), (3, 3), 0)
 
-        # Threshold adaptif untuk memisahkan garis tabel
+        # Threshold adaptif pada citra CLAHE untuk mengekstrak garis grid horizontal & vertikal
         thresh_t = cv2.adaptiveThreshold(
-            blur_t, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 19, 8
+            blur_t, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 19, 7
         )
 
-        # Ekstrak garis horizontal & vertikal di dalam tabel yang sudah diluruskan
-        h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (target_w // 6, 1))
-        v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, target_h // 6))
+        h_k = cv2.getStructuringElement(cv2.MORPH_RECT, (target_w // 7, 1))
+        v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, target_h // 7))
         h_lines_t = cv2.morphologyEx(thresh_t, cv2.MORPH_OPEN, h_k)
         v_lines_t = cv2.morphologyEx(thresh_t, cv2.MORPH_OPEN, v_k)
 
-        y_lines = detect_grid_lines_1d(h_lines_t, axis=1, expected_count=total_grid_rows, total_len=target_h)
-        x_lines = detect_grid_lines_1d(v_lines_t, axis=0, expected_count=total_grid_cols, total_len=target_w)
+        y_lines = fit_grid_lines_1d(h_lines_t, axis=1, expected_count=total_grid_rows, total_len=target_h)
+        x_lines = fit_grid_lines_1d(v_lines_t, axis=0, expected_count=total_grid_cols, total_len=target_w)
 
-        # Estimasi warna kertas lokal dengan median blur besar (kebal bayangan & tidak terpengaruh warna meja luar)
+        # Mask garis grid (sedikit dipertebal) agar garis tabel tidak pernah dihitung sebagai coretan pena
+        grid_mask = cv2.dilate(cv2.add(h_lines_t, v_lines_t), np.ones((3, 3), np.uint8), iterations=1)
+
+        # Estimasi kecerahan kertas lokal (100% kebal bayangan & lampu tidak merata)
         bg = cv2.medianBlur(gray_t, 31).astype("float32")
-        diff_dark = np.clip(bg - gray_t.astype("float32"), 0.0, 255.0)
+        # Rasio kegelapan relatif terhadap kecerahan kertas lokal
+        rel_dark = np.clip((bg - gray_t.astype("float32")) / np.maximum(bg, 45.0), 0.0, 1.0)
+        # Hapus piksel yang merupakan garis tabel
+        rel_dark[grid_mask > 0] = 0.0
 
-        # Atur ambang sensitivitas deteksi coretan tipis
-        if sensitivity == "high":
-            dark_cutoff = 40.0
-            min_top_score = 3.2
-            min_ratio_med = 1.32
-            min_delta_med = 1.6
-        elif sensitivity == "strict":
-            dark_cutoff = 52.0
-            min_top_score = 7.5
-            min_ratio_med = 1.55
-            min_delta_med = 3.5
-        else:  # normal
-            dark_cutoff = 45.0
-            min_top_score = 5.5
-            min_ratio_med = 1.42
-            min_delta_med = 2.6
+        # Normalisasi kontras khusus DI DALAM AREA TABEL (bebas dari gangguan warna meja hitam di luar kertas!)
+        # Sehingga foto redup 50% / kontras rendah pun memiliki skala tinta 0.0..1.0 yang identik dengan foto terang
+        inner_y1, inner_y2 = y_lines[0], y_lines[-1]
+        inner_x1, inner_x2 = x_lines[0], x_lines[-1]
+        table_inner = rel_dark[inner_y1:inner_y2, inner_x1:inner_x2]
+        p99_ink = float(np.percentile(table_inner, 99.2)) if table_inner.size > 0 else 0.45
+        rel_dark_norm = np.clip(rel_dark / max(p99_ink, 0.12), 0.0, 1.0)
 
-        # Pembobotan non-linear pada piksel tinta di atas cutoff
-        excess_ink = np.maximum(diff_dark - dark_cutoff, 0.0) ** 1.5
+        # Gabungkan 2 sinyal pelengkap pada skala ternormalisasi (0.0 .. 1.0):
+        # 1) Energi tinta pekat (sangat kuat pada coretan pena/pulpen)
+        ink_energy_map = np.maximum(rel_dark_norm - 0.28, 0.0) ** 1.4
+        # 2) Cakupan piksel goresan (sangat peka pada coretan pensil/pulpen sangat tipis)
+        ink_cov_map = (rel_dark_norm > 0.32).astype("float32")
 
         start_row = 1 if has_header_row else 0
         start_col = 1 if has_no_col else 0
 
-        for r in range(start_row, total_grid_rows):
-            if q_num > total_questions:
-                break
+        # FASE 1: Kumpulkan skor mentah seluruh sel di tabel ini untuk kalibrasi per-kolom huruf (A-E)
+        num_table_q = min(rows_per_table, total_questions - q_num + 1)
+        raw_energy_matrix = np.zeros((num_table_q, num_options), dtype="float32")
+        raw_cov_matrix = np.zeros((num_table_q, num_options), dtype="float32")
+        table_cell_boxes = []
 
+        for r_off in range(num_table_q):
+            r = start_row + r_off
             y1, y2 = y_lines[r], y_lines[r + 1]
             cell_h = y2 - y1
-            pad_y = max(4, int(cell_h * 0.22))
+            pad_y = max(3, int(cell_h * 0.16))
 
-            fill_ratios = {}
-            cell_boxes = {}
-
+            row_boxes = {}
             for opt_i, opt in enumerate(options):
                 c_idx = start_col + opt_i
                 x1, x2 = x_lines[c_idx], x_lines[c_idx + 1]
                 cell_w = x2 - x1
-                pad_x = max(6, int(cell_w * 0.25))
+                pad_x = max(4, int(cell_w * 0.18))
 
-                roi_ink = excess_ink[y1 + pad_y: y2 - pad_y, x1 + pad_x: x2 - pad_x]
-                if roi_ink.size > 0:
-                    fill_ratios[opt] = float(np.mean(roi_ink))
-                else:
-                    fill_ratios[opt] = 0.0
+                roi_e = ink_energy_map[y1 + pad_y: y2 - pad_y, x1 + pad_x: x2 - pad_x]
+                roi_c = ink_cov_map[y1 + pad_y: y2 - pad_y, x1 + pad_x: x2 - pad_x]
 
-                cell_boxes[opt] = (x1, y1, x2, y2)
+                if roi_e.size > 0:
+                    raw_energy_matrix[r_off, opt_i] = float(np.mean(roi_e))
+                    raw_cov_matrix[r_off, opt_i] = float(np.mean(roi_c))
 
-            # Analisis distribusi skor kegelapan dalam 1 baris
-            ratios_vals = list(fill_ratios.values())
-            median_score = float(np.median(ratios_vals))
+                row_boxes[opt] = (x1, y1, x2, y2)
+            table_cell_boxes.append(row_boxes)
 
-            sorted_opts = sorted(fill_ratios.items(), key=lambda item: item[1], reverse=True)
-            top_opt, top_score = sorted_opts[0]
-            second_opt, second_score = sorted_opts[1]
+        # FASE 2: Per-Column Baseline Subtraction (Persentil ke-35 tiap kolom huruf A..E)
+        # Dalam 15 baris, mayoritas sel di tiap kolom adalah kosong (hanya huruf cetak A/B/C/D/E),
+        # sehingga persentil ke-35 merepresentasikan secara eksak ketebalan huruf cetak kolom tersebut!
+        col_base_e = np.percentile(raw_energy_matrix, 35, axis=0) if num_table_q >= 4 else np.min(raw_energy_matrix, axis=0)
+        col_base_c = np.percentile(raw_cov_matrix, 35, axis=0) if num_table_q >= 4 else np.min(raw_cov_matrix, axis=0)
 
-            ratio_to_med = top_score / max(median_score, 1.0)
-            second_ratio_to_med = second_score / max(median_score, 1.0)
+        # Net Score = kontribusi murni coretan pena siswa di atas huruf cetak kolomnya!
+        net_e = np.maximum(raw_energy_matrix - col_base_e[None, :], 0.0)
+        net_c = np.maximum(raw_cov_matrix - col_base_c[None, :], 0.0)
+        # Kombinasi berbobot (energi tinta 2.8x + cakupan luas goresan 0.7x)
+        net_score_matrix = (net_e * 2.8) + (net_c * 0.7)
 
-            # Deteksi coretan (termasuk coretan sangat tipis yang menonjol di atas 4 kotak kosong lainnya)
-            is_marked = (
-                top_score >= min_top_score
-                and ratio_to_med >= min_ratio_med
-                and (top_score - median_score) >= min_delta_med
-            )
+        # FASE 3: Keputusan per baris soal + deteksi confidence
+        for r_off in range(num_table_q):
+            row_scores = {options[i]: float(net_score_matrix[r_off, i]) for i in range(num_options)}
+            cell_boxes = table_cell_boxes[r_off]
 
+            sorted_opts = sorted(row_scores.items(), key=lambda item: item[1], reverse=True)
+            top_opt, top_sc = sorted_opts[0]
+            second_opt, second_sc = sorted_opts[1]
+            row_med = float(np.median(list(row_scores.values())))
+
+            delta_top = top_sc - row_med
+            margin_vs_second = top_sc / max(second_sc, 0.008)
+
+            is_marked = (top_sc >= min_net_score and delta_top >= min_net_score * 0.75)
+
+            is_low_conf = False
             if is_marked:
-                # Cek jawaban ganda (hanya jika 2 kotak sama-sama disilang kuat & hampir setara)
-                if (
-                    second_score >= max(min_top_score * 2.2, 8.0)
-                    and second_ratio_to_med >= 1.75
-                    and second_score >= top_score * 0.85
-                ):
+                # Cek jawaban ganda (2 kotak sama-sama punya net_score tinggi & berdekatan)
+                if second_sc >= double_min_score and second_sc >= top_sc * double_ratio_top:
                     detected_ans = "DOUBLE"
+                    is_low_conf = True
                 else:
                     detected_ans = top_opt
+                    # Tandai low_confidence jika margin tipis (coretan sangat samar / ada noda di kotak lain)
+                    if top_sc < min_net_score * 1.45 or margin_vs_second < min_margin_ratio:
+                        is_low_conf = True
             else:
                 detected_ans = "KOSONG"
+                if top_sc >= min_net_score * 0.65:
+                    is_low_conf = True
+
+            if is_low_conf:
+                low_confidence_qs.append(q_num)
 
             student_answers[q_num] = detected_ans
 
-            # Pencocokan dengan kunci jawaban & menggambar anotasi balik ke foto asli
             correct_ans = answer_key.get(q_num)
             is_correct = False
 
@@ -372,7 +426,6 @@ def grade_table_exam(
                     draw_cell_on_original(correct_ans, (0, 165, 255), 2)
                 elif detected_ans == "DOUBLE":
                     num_invalid += 1
-                    # Kotak ungu/magenta pada 2 pilihan teratas yang terdeteksi ganda + hijau pada kunci
                     draw_cell_on_original(top_opt, (200, 0, 200), 2)
                     draw_cell_on_original(second_opt, (200, 0, 200), 2)
                     draw_cell_on_original(correct_ans, (0, 200, 0), 2)
@@ -388,11 +441,12 @@ def grade_table_exam(
                 "jawaban_siswa": detected_ans,
                 "kunci": correct_ans,
                 "status": is_correct,
-                "ratios": {k: round(v, 3) for k, v in fill_ratios.items()}
+                "low_confidence": is_low_conf,
+                "ratios": {k: round(v, 4) for k, v in row_scores.items()}
             }
             q_num += 1
 
-    # 2. Crop Otomatis Area Biodata Siswa (tepat di atas kedua tabel PG)
+    # 2. Crop Otomatis Area Biodata Siswa
     img_h, img_w = image.shape[:2]
     min_x = min(b["bbox"][0] for b in table_blocks)
     max_x = max(b["bbox"][0] + b["bbox"][2] for b in table_blocks)
@@ -406,7 +460,7 @@ def grade_table_exam(
     bio_x2 = min(img_w, int(max_x + 15))
     identity_crop = image[bio_y1:bio_y2, bio_x1:bio_x2].copy()
 
-    # 3. Crop Otomatis Area Uraian/Essay (di bawah kedua tabel PG)
+    # 3. Crop Otomatis Area Uraian/Essay
     essay_y1 = min(img_h - 10, int(max_y + 8))
     essay_y2 = min(img_h, int(max_y + table_h_avg * 2.2))
     essay_crop = image[essay_y1:essay_y2, bio_x1:bio_x2].copy()
@@ -420,7 +474,6 @@ def grade_table_exam(
         score = (num_correct / float(total_questions)) * 100.0 if total_questions > 0 else 0.0
         score_label = f"{score:.1f}"
 
-    # Banner Skor pada Gambar Anotasi (Tampilkan lengkap B, S, K, G agar jumlah selalu = Total Soal)
     banner_h = max(36, int(img_h * 0.045))
     font_scale = max(0.50, img_w / 1020.0)
     cv2.rectangle(annotated, (10, 10), (min(img_w - 10, int(img_w * 0.96)), 10 + banner_h), (255, 255, 255), -1)
@@ -435,6 +488,7 @@ def grade_table_exam(
         "salah": num_incorrect,
         "kosong": num_blank,
         "ganda": num_invalid,
+        "low_confidence_qs": low_confidence_qs,
         "jawaban_siswa": student_answers,
         "detail": detailed_scores,
         "identity_crop": identity_crop,

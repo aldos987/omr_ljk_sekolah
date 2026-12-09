@@ -25,7 +25,7 @@ from generate_ljk import generate_pdf_template, load_settings, DEFAULT_SETTINGS
 from omr_grader import load_template_config, find_corner_markers, calibrate_and_warp, grade_exam
 from omr_table_grader import grade_table_exam
 
-ENGINE_VERSION = "v2.4 (Lengkap B+S+K+G = Total Soal + Anti-EXIF + Hemat RAM)"
+ENGINE_VERSION = "v3.0 (Presisi Tinggi: Grid-Fit + CLAHE + Kalibrasi per Huruf)"
 
 app = Flask(__name__)
 app.secret_key = "omr_sma_ykpp_pendopo_secret"
@@ -1034,11 +1034,14 @@ def grade_batch():
 
             ganda_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "DOUBLE"]
             kosong_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "KOSONG"]
+            low_conf_nums = [str(q) for q in result.get("low_confidence_qs", []) if str(q) not in ganda_nums and str(q) not in kosong_nums]
             catatan_parts = []
             if ganda_nums:
                 catatan_parts.append("Ganda: No." + ",".join(ganda_nums))
             if kosong_nums:
                 catatan_parts.append("Kosong: No." + ",".join(kosong_nums[:8]) + ("..." if len(kosong_nums) > 8 else ""))
+            if low_conf_nums:
+                catatan_parts.append("Cek Tipis: No." + ",".join(low_conf_nums[:6]))
             total_checked = result["benar"] + result["salah"] + result["kosong"] + result["ganda"]
 
             row = {
