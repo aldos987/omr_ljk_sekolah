@@ -17,4 +17,4 @@ RUN mkdir -p /app/uploads /app/hasil_koreksi/identitas_siswa /app/hasil_koreksi/
 ENV PORT=7860
 EXPOSE 7860
 
-CMD ["gunicorn", "--bind", "0.0.0.0:7860", "--workers", "2", "--timeout", "180", "web_app:app"]
+CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-7860} --workers 1 --threads 2 --timeout 300 web_app:app"]

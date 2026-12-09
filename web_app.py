@@ -12,6 +12,7 @@ Memudahkan guru untuk:
 
 import os
 import re
+import gc
 import json
 import glob
 import shutil
@@ -719,21 +720,24 @@ def preview_img():
 def view_id_crop(filename):
     crop_path = os.path.join(OUTPUT_FOLDER, "identitas_siswa", filename)
     if os.path.exists(crop_path):
-        return send_file(crop_path, mimetype="image/png")
+        mime = "image/jpeg" if filename.lower().endswith((".jpg", ".jpeg")) else "image/png"
+        return send_file(crop_path, mimetype=mime)
     return "Crop tidak ditemukan", 404
 
 @app.route("/essay-crop/<filename>")
 def view_essay_crop(filename):
     crop_path = os.path.join(OUTPUT_FOLDER, "uraian_essay", filename)
     if os.path.exists(crop_path):
-        return send_file(crop_path, mimetype="image/png")
+        mime = "image/jpeg" if filename.lower().endswith((".jpg", ".jpeg")) else "image/png"
+        return send_file(crop_path, mimetype=mime)
     return "Foto essay tidak ditemukan", 404
 
 @app.route("/annotated-img/<filename>")
 def view_annotated_img(filename):
     ann_path = os.path.join(OUTPUT_FOLDER, filename)
     if os.path.exists(ann_path):
-        return send_file(ann_path, mimetype="image/png")
+        mime = "image/jpeg" if filename.lower().endswith((".jpg", ".jpeg")) else "image/png"
+        return send_file(ann_path, mimetype=mime)
     return "Gambar koreksi tidak ditemukan", 404
 
 @app.route("/download-preset/<paper_sz>/<int:num_q>")
@@ -955,6 +959,13 @@ def grade_batch():
             if image is None:
                 raise ValueError("File gambar tidak dapat dibaca.")
 
+            # Auto-resize foto kamera HP beresolusi tinggi agar hemat RAM & 5x lebih cepat di server cloud
+            max_side = 1400 if ljk_mode == "tabel" else 1800
+            ih, iw = image.shape[:2]
+            if max(ih, iw) > max_side:
+                sc = max_side / float(max(ih, iw))
+                image = cv2.resize(image, (int(iw * sc), int(ih * sc)), interpolation=cv2.INTER_AREA)
+
             if ljk_mode == "tabel":
                 result = grade_table_exam(
                     image,
@@ -971,16 +982,16 @@ def grade_batch():
                 warped = calibrate_and_warp(image, markers, config, target_width=1240)
                 result = grade_exam(warped, config, answer_key, threshold_cross=marker_thresh, points_per_question=points_val)
 
-            id_crop_name = f"id_{base_name}.png"
-            cv2.imwrite(os.path.join(crop_dir, id_crop_name), result["identity_crop"])
+            id_crop_name = f"id_{base_name}.jpg"
+            cv2.imwrite(os.path.join(crop_dir, id_crop_name), result["identity_crop"], [cv2.IMWRITE_JPEG_QUALITY, 82])
 
-            ann_name = f"hasil_{base_name}.png"
-            cv2.imwrite(os.path.join(OUTPUT_FOLDER, ann_name), result["annotated_image"])
+            ann_name = f"hasil_{base_name}.jpg"
+            cv2.imwrite(os.path.join(OUTPUT_FOLDER, ann_name), result["annotated_image"], [cv2.IMWRITE_JPEG_QUALITY, 82])
 
             essay_url = None
             if "essay_crop" in result and result["essay_crop"] is not None and result["essay_crop"].size > 0:
-                essay_name = f"essay_{base_name}.png"
-                cv2.imwrite(os.path.join(essay_dir, essay_name), result["essay_crop"])
+                essay_name = f"essay_{base_name}.jpg"
+                cv2.imwrite(os.path.join(essay_dir, essay_name), result["essay_crop"], [cv2.IMWRITE_JPEG_QUALITY, 82])
                 essay_url = f"/essay-crop/{essay_name}"
 
             row = {
@@ -1000,6 +1011,10 @@ def grade_batch():
                 st = "V" if result["detail"].get(q_num, {}).get("status") else "X"
                 row[f"No_{q_num:02d}"] = f"{ans} ({st})"
             rekap_data.append(row)
+
+            # Bebaskan memori segera setelah selesai memproses 1 foto (cegah OOM 502 pada batch besar)
+            del image, result
+            gc.collect()
         except Exception as e:
             rekap_data.append({
                 "No": idx,

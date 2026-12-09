@@ -220,13 +220,21 @@ def grade_table_exam(
     total_grid_rows = rows_per_table + (1 if has_header_row else 0)
     total_grid_cols = num_options + (1 if has_no_col else 0)
 
-    # Normalisasi kontras otomatis (p2-p98 -> 0-255) agar foto redup & coretan sangat tipis tetap tajam
+    # Perkecil foto beresolusi sangat besar (misal kamera HP 12MP) agar super cepat & hemat RAM di cloud (Render 512MB)
+    max_dim = 1400
+    ih, iw = image.shape[:2]
+    if max(ih, iw) > max_dim:
+        scale = max_dim / float(max(ih, iw))
+        image = cv2.resize(image, (int(iw * scale), int(ih * scale)), interpolation=cv2.INTER_AREA)
+
+    # Normalisasi kontras otomatis pada grayscale (hemat RAM 12x dibanding float32 3-channel)
     g0 = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     p2, p98 = np.percentile(g0, (2, 98))
     if (p98 - p2) > 5.0:
-        proc_image = np.clip((image.astype("float32") - p2) / float(p98 - p2) * 255.0, 0, 255).astype("uint8")
+        g_norm = np.clip((g0.astype("float32") - p2) * (255.0 / float(p98 - p2)), 0, 255).astype("uint8")
     else:
-        proc_image = image.copy()
+        g_norm = g0
+    proc_image = cv2.cvtColor(g_norm, cv2.COLOR_GRAY2BGR)
 
     # 1. Temukan blok-blok tabel pilihan ganda pada citra yang sudah dinormalisasi
     table_blocks = find_table_blocks(proc_image, expected_tables=num_tables)
