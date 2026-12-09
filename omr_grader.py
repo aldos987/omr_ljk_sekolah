@@ -258,10 +258,10 @@ def grade_exam(warped_img, config, answer_key, threshold_cross=0.18, points_per_
         score = (num_correct / float(total_questions)) * 100.0 if total_questions > 0 else 0.0
         score_label = f"{score:.1f}"
     
-    cv2.rectangle(annotated, (15, 15), (720, 65), (255, 255, 255), -1)
-    cv2.rectangle(annotated, (15, 15), (720, 65), (0, 0, 150), 2)
-    score_banner = f"NILAI: {score_label} | B: {num_correct} | S: {num_incorrect} | K: {num_blank}"
-    cv2.putText(annotated, score_banner, (25, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 0, 180), 2)
+    cv2.rectangle(annotated, (15, 15), (780, 65), (255, 255, 255), -1)
+    cv2.rectangle(annotated, (15, 15), (780, 65), (0, 0, 150), 2)
+    score_banner = f"NILAI: {score_label} | B:{num_correct} S:{num_incorrect} K:{num_blank} G:{num_invalid}"
+    cv2.putText(annotated, score_banner, (25, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.80, (0, 0, 180), 2)
     
     return {
         "score": round(score, 2),

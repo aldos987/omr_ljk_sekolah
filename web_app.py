@@ -25,7 +25,7 @@ from generate_ljk import generate_pdf_template, load_settings, DEFAULT_SETTINGS
 from omr_grader import load_template_config, find_corner_markers, calibrate_and_warp, grade_exam
 from omr_table_grader import grade_table_exam
 
-ENGINE_VERSION = "v2.3 (Peka Coretan Tipis + Anti-EXIF + Hemat RAM)"
+ENGINE_VERSION = "v2.4 (Lengkap B+S+K+G = Total Soal + Anti-EXIF + Hemat RAM)"
 
 app = Flask(__name__)
 app.secret_key = "omr_sma_ykpp_pendopo_secret"
@@ -490,11 +490,19 @@ HTML_TEMPLATE = """
 
                 {% if rekap_results %}
                 <hr class="my-4">
-                <div class="d-flex justify-content-between align-items-center mb-3">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                     <h5 class="fw-bold text-success m-0"><i class="bi bi-table me-2"></i>Hasil Rekapitulasi Nilai Siswa</h5>
                     <a href="/download-excel" class="btn btn-success">
                         <i class="bi bi-file-earmark-excel me-1"></i> Unduh Rekap Excel (.xlsx)
                     </a>
+                </div>
+                <div class="alert alert-light border py-2 px-3 small mb-3">
+                    <strong>Keterangan Warna &amp; Kolom:</strong>
+                    <span class="badge bg-success ms-1">Hijau</span> Benar / Kunci &bull;
+                    <span class="badge bg-danger ms-1">Merah</span> Salah &bull;
+                    <span class="badge bg-warning text-dark ms-1">Kuning</span> Kosong &bull;
+                    <span class="badge ms-1" style="background-color:#9c27b0;">Ungu</span> Ganda (2 silangan) &bull;
+                    <span class="text-muted"><b>Benar + Salah + Kosong + Ganda = Total Soal</b></span>
                 </div>
                 <div class="table-responsive">
                     <table class="table table-bordered table-hover align-middle">
@@ -507,6 +515,8 @@ HTML_TEMPLATE = """
                                 <th>Benar</th>
                                 <th>Salah</th>
                                 <th>Kosong</th>
+                                <th>Ganda</th>
+                                <th>Total</th>
                                 <th>Foto Identitas</th>
                                 <th>Bukti Koreksi / Essay</th>
                             </tr>
@@ -517,6 +527,9 @@ HTML_TEMPLATE = """
                                 <td>{{ loop.index }}</td>
                                 <td>
                                     <div class="fw-bold">{{ r['Nama File'] }}</div>
+                                    {% if r.get('Catatan Cek') %}
+                                    <div class="small text-warning-emphasis">{{ r['Catatan Cek'] }}</div>
+                                    {% endif %}
                                     {% if r.get('Keterangan') %}
                                     <div class="small text-danger">{{ r['Keterangan'] }}</div>
                                     {% endif %}
@@ -525,7 +538,9 @@ HTML_TEMPLATE = """
                                 <td><span class="badge bg-primary fs-6">{{ r['Nilai Akhir'] }}</span></td>
                                 <td class="text-success fw-bold">{{ r['Benar'] }}</td>
                                 <td class="text-danger fw-bold">{{ r['Salah'] }}</td>
-                                <td class="text-muted">{{ r['Kosong'] }}</td>
+                                <td class="text-muted fw-bold">{{ r['Kosong'] }}</td>
+                                <td class="fw-bold" style="color:#9c27b0;">{{ r.get('Ganda', 0) }}</td>
+                                <td class="small text-dark fw-bold">{{ r.get('Total Soal', r['Benar'] + r['Salah'] + r['Kosong'] + r.get('Ganda', 0)) }}</td>
                                 <td>
                                     {% if r.get('id_crop_url') %}
                                     <a href="{{ r['id_crop_url'] }}" target="_blank">
@@ -1017,6 +1032,15 @@ def grade_batch():
                 cv2.imwrite(os.path.join(essay_dir, essay_name), result["essay_crop"], [cv2.IMWRITE_JPEG_QUALITY, 82])
                 essay_url = f"/essay-crop/{essay_name}"
 
+            ganda_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "DOUBLE"]
+            kosong_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "KOSONG"]
+            catatan_parts = []
+            if ganda_nums:
+                catatan_parts.append("Ganda: No." + ",".join(ganda_nums))
+            if kosong_nums:
+                catatan_parts.append("Kosong: No." + ",".join(kosong_nums[:8]) + ("..." if len(kosong_nums) > 8 else ""))
+            total_checked = result["benar"] + result["salah"] + result["kosong"] + result["ganda"]
+
             row = {
                 "No": idx,
                 "Nama File": f.filename,
@@ -1025,6 +1049,9 @@ def grade_batch():
                 "Benar": result["benar"],
                 "Salah": result["salah"],
                 "Kosong": result["kosong"],
+                "Ganda": result["ganda"],
+                "Total Soal": f"{total_checked}/{active_total_q}",
+                "Catatan Cek": " | ".join(catatan_parts),
                 "id_crop_url": f"/id-crop/{id_crop_name}",
                 "annotated_url": f"/annotated-img/{ann_name}",
                 "essay_crop_url": essay_url

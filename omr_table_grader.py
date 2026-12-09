@@ -367,12 +367,15 @@ def grade_table_exam(
                     is_correct = True
                     num_correct += 1
                     draw_cell_on_original(detected_ans, (0, 200, 0), 2)
-                elif detected_ans in ["KOSONG", "DOUBLE"]:
-                    if detected_ans == "KOSONG":
-                        num_blank += 1
-                    else:
-                        num_invalid += 1
+                elif detected_ans == "KOSONG":
+                    num_blank += 1
                     draw_cell_on_original(correct_ans, (0, 165, 255), 2)
+                elif detected_ans == "DOUBLE":
+                    num_invalid += 1
+                    # Kotak ungu/magenta pada 2 pilihan teratas yang terdeteksi ganda + hijau pada kunci
+                    draw_cell_on_original(top_opt, (200, 0, 200), 2)
+                    draw_cell_on_original(second_opt, (200, 0, 200), 2)
+                    draw_cell_on_original(correct_ans, (0, 200, 0), 2)
                 else:
                     num_incorrect += 1
                     draw_cell_on_original(detected_ans, (0, 0, 230), 2)
@@ -417,13 +420,13 @@ def grade_table_exam(
         score = (num_correct / float(total_questions)) * 100.0 if total_questions > 0 else 0.0
         score_label = f"{score:.1f}"
 
-    # Banner Skor pada Gambar Anotasi
+    # Banner Skor pada Gambar Anotasi (Tampilkan lengkap B, S, K, G agar jumlah selalu = Total Soal)
     banner_h = max(36, int(img_h * 0.045))
-    font_scale = max(0.55, img_w / 950.0)
-    cv2.rectangle(annotated, (10, 10), (min(img_w - 10, int(img_w * 0.94)), 10 + banner_h), (255, 255, 255), -1)
-    cv2.rectangle(annotated, (10, 10), (min(img_w - 10, int(img_w * 0.94)), 10 + banner_h), (0, 0, 180), 2)
-    score_banner = f"PG SKOR: {score_label} | B:{num_correct} S:{num_incorrect} K:{num_blank}"
-    cv2.putText(annotated, score_banner, (18, 10 + int(banner_h * 0.72)), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 180), 2)
+    font_scale = max(0.50, img_w / 1020.0)
+    cv2.rectangle(annotated, (10, 10), (min(img_w - 10, int(img_w * 0.96)), 10 + banner_h), (255, 255, 255), -1)
+    cv2.rectangle(annotated, (10, 10), (min(img_w - 10, int(img_w * 0.96)), 10 + banner_h), (0, 0, 180), 2)
+    score_banner = f"PG SKOR: {score_label} | B:{num_correct} S:{num_incorrect} K:{num_blank} G:{num_invalid}"
+    cv2.putText(annotated, score_banner, (16, 10 + int(banner_h * 0.72)), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 0, 180), 2)
 
     return {
         "score": round(score, 2),
