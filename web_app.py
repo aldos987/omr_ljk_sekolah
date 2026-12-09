@@ -18,10 +18,14 @@ import glob
 import shutil
 from flask import Flask, request, render_template_string, send_file, redirect, url_for, flash
 import cv2
+import numpy as np
 import pandas as pd
+from PIL import Image, ImageOps
 from generate_ljk import generate_pdf_template, load_settings, DEFAULT_SETTINGS
 from omr_grader import load_template_config, find_corner_markers, calibrate_and_warp, grade_exam
 from omr_table_grader import grade_table_exam
+
+ENGINE_VERSION = "v2.3 (Peka Coretan Tipis + Anti-EXIF + Hemat RAM)"
 
 app = Flask(__name__)
 app.secret_key = "omr_sma_ykpp_pendopo_secret"
@@ -587,7 +591,7 @@ HTML_TEMPLATE = """
 </div>
 
 <footer class="text-center text-muted py-4 mt-5 border-top">
-    <small>&copy; 2026 {{ settings.nama_sekolah }} &bull; Sistem OMR &amp; Desain LJK Digital (A4 &amp; F4 Folio)</small>
+    <small>&copy; 2026 {{ settings.nama_sekolah }} &bull; Sistem OMR &amp; Desain LJK Digital (A4 &amp; F4 Folio) &bull; <span class="badge bg-light text-dark border">Engine {{ engine_version }}</span></small>
 </footer>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
@@ -690,7 +694,8 @@ def index():
         rekap_results=None,
         local_ip=get_local_ip(),
         active_tab="design",
-        last_mode="marker"
+        last_mode="marker",
+        engine_version=ENGINE_VERSION
     )
 
 @app.route("/logo-img/<pos>")
@@ -879,6 +884,19 @@ def parse_answer_keys_flexible(raw_keys):
     return answer_key
 
 
+def load_image_exif_safe(path):
+    """Membaca gambar dengan normalisasi orientasi EXIF agar 100% identik di Windows, Linux, dan HP."""
+    try:
+        pil_img = Image.open(path)
+        pil_img = ImageOps.exif_transpose(pil_img)
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
+        rgb = np.array(pil_img)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Exception:
+        return cv2.imread(path)
+
+
 @app.route("/grade-batch", methods=["POST"])
 def grade_batch():
     ljk_mode = request.form.get("ljk_mode", "marker").strip().lower()
@@ -921,7 +939,8 @@ def grade_batch():
             last_mode=ljk_mode,
             last_answer_keys=raw_keys,
             last_scoring_mode=scoring_mode,
-            last_points=raw_points
+            last_points=raw_points,
+            engine_version=ENGINE_VERSION
         )
 
     config = None
@@ -946,16 +965,20 @@ def grade_batch():
     os.makedirs(essay_dir, exist_ok=True)
 
     rekap_data = []
+    import time
+    run_ts = int(time.time())
 
     for idx, f in enumerate(files, 1):
         if not f.filename:
             continue
-        save_path = os.path.join(UPLOAD_FOLDER, f.filename)
+        safe_base = re.sub(r'[^a-zA-Z0-9_\-]', '_', os.path.splitext(f.filename)[0])
+        ext_orig = os.path.splitext(f.filename)[1] or ".jpg"
+        unique_prefix = f"{run_ts}_{idx:02d}_{safe_base}"
+        save_path = os.path.join(UPLOAD_FOLDER, f"{unique_prefix}{ext_orig}")
         f.save(save_path)
-        base_name = os.path.splitext(f.filename)[0]
 
         try:
-            image = cv2.imread(save_path)
+            image = load_image_exif_safe(save_path)
             if image is None:
                 raise ValueError("File gambar tidak dapat dibaca.")
 
@@ -982,15 +1005,15 @@ def grade_batch():
                 warped = calibrate_and_warp(image, markers, config, target_width=1240)
                 result = grade_exam(warped, config, answer_key, threshold_cross=marker_thresh, points_per_question=points_val)
 
-            id_crop_name = f"id_{base_name}.jpg"
+            id_crop_name = f"id_{unique_prefix}.jpg"
             cv2.imwrite(os.path.join(crop_dir, id_crop_name), result["identity_crop"], [cv2.IMWRITE_JPEG_QUALITY, 82])
 
-            ann_name = f"hasil_{base_name}.jpg"
+            ann_name = f"hasil_{unique_prefix}.jpg"
             cv2.imwrite(os.path.join(OUTPUT_FOLDER, ann_name), result["annotated_image"], [cv2.IMWRITE_JPEG_QUALITY, 82])
 
             essay_url = None
             if "essay_crop" in result and result["essay_crop"] is not None and result["essay_crop"].size > 0:
-                essay_name = f"essay_{base_name}.jpg"
+                essay_name = f"essay_{unique_prefix}.jpg"
                 cv2.imwrite(os.path.join(essay_dir, essay_name), result["essay_crop"], [cv2.IMWRITE_JPEG_QUALITY, 82])
                 essay_url = f"/essay-crop/{essay_name}"
 
@@ -1049,7 +1072,8 @@ def grade_batch():
         last_answer_keys=raw_keys,
         last_scoring_mode=scoring_mode,
         last_points=raw_points,
-        last_sensitivity=sensitivity
+        last_sensitivity=sensitivity,
+        engine_version=ENGINE_VERSION
     )
 
 @app.route("/download-excel")

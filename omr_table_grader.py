@@ -227,17 +227,8 @@ def grade_table_exam(
         scale = max_dim / float(max(ih, iw))
         image = cv2.resize(image, (int(iw * scale), int(ih * scale)), interpolation=cv2.INTER_AREA)
 
-    # Normalisasi kontras otomatis pada grayscale (hemat RAM 12x dibanding float32 3-channel)
-    g0 = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    p2, p98 = np.percentile(g0, (2, 98))
-    if (p98 - p2) > 5.0:
-        g_norm = np.clip((g0.astype("float32") - p2) * (255.0 / float(p98 - p2)), 0, 255).astype("uint8")
-    else:
-        g_norm = g0
-    proc_image = cv2.cvtColor(g_norm, cv2.COLOR_GRAY2BGR)
-
-    # 1. Temukan blok-blok tabel pilihan ganda pada citra yang sudah dinormalisasi
-    table_blocks = find_table_blocks(proc_image, expected_tables=num_tables)
+    # 1. Temukan blok-blok tabel pilihan ganda langsung pada foto (tanpa global stretch yang terganggu warna meja gelap)
+    table_blocks = find_table_blocks(image, expected_tables=num_tables)
 
     annotated = image.copy()
     student_answers = {}
@@ -254,7 +245,7 @@ def grade_table_exam(
     q_num = 1
     for t_idx, block in enumerate(table_blocks):
         quad = block["quad"]
-        warped_table, M = warp_table(proc_image, quad, target_w=target_w, target_h=target_h)
+        warped_table, M = warp_table(image, quad, target_w=target_w, target_h=target_h)
         M_inv = np.linalg.inv(M)
 
         gray_t = cv2.cvtColor(warped_table, cv2.COLOR_BGR2GRAY)
@@ -274,26 +265,26 @@ def grade_table_exam(
         y_lines = detect_grid_lines_1d(h_lines_t, axis=1, expected_count=total_grid_rows, total_len=target_h)
         x_lines = detect_grid_lines_1d(v_lines_t, axis=0, expected_count=total_grid_cols, total_len=target_w)
 
-        # Estimasi warna kertas lokal dengan median blur besar (kebal bayangan & foto redup)
+        # Estimasi warna kertas lokal dengan median blur besar (kebal bayangan & tidak terpengaruh warna meja luar)
         bg = cv2.medianBlur(gray_t, 31).astype("float32")
         diff_dark = np.clip(bg - gray_t.astype("float32"), 0.0, 255.0)
 
         # Atur ambang sensitivitas deteksi coretan tipis
         if sensitivity == "high":
-            dark_cutoff = 35.0
-            min_top_score = 3.5
-            min_ratio_med = 1.28
-            min_delta_med = 1.5
+            dark_cutoff = 40.0
+            min_top_score = 3.2
+            min_ratio_med = 1.32
+            min_delta_med = 1.6
         elif sensitivity == "strict":
-            dark_cutoff = 50.0
-            min_top_score = 7.0
-            min_ratio_med = 1.50
+            dark_cutoff = 52.0
+            min_top_score = 7.5
+            min_ratio_med = 1.55
             min_delta_med = 3.5
         else:  # normal
-            dark_cutoff = 42.0
-            min_top_score = 5.0
-            min_ratio_med = 1.38
-            min_delta_med = 2.5
+            dark_cutoff = 45.0
+            min_top_score = 5.5
+            min_ratio_med = 1.42
+            min_delta_med = 2.6
 
         # Pembobotan non-linear pada piksel tinta di atas cutoff
         excess_ink = np.maximum(diff_dark - dark_cutoff, 0.0) ** 1.5
