@@ -252,6 +252,7 @@ def grade_table_exam(
     student_answers = {}
     detailed_scores = {}
     low_confidence_qs = []
+    cancelled_info = []
 
     num_correct = 0
     num_incorrect = 0
@@ -265,18 +266,15 @@ def grade_table_exam(
     if sensitivity == "high":
         min_net_score = 0.032
         min_margin_ratio = 1.28
-        double_min_score = 0.065
-        double_ratio_top = 0.78
+        second_mark_thresh = 0.085
     elif sensitivity == "strict":
         min_net_score = 0.065
         min_margin_ratio = 1.50
-        double_min_score = 0.095
-        double_ratio_top = 0.80
+        second_mark_thresh = 0.110
     else:  # normal
         min_net_score = 0.045
         min_margin_ratio = 1.38
-        double_min_score = 0.080
-        double_ratio_top = 0.78
+        second_mark_thresh = 0.095
 
     q_num = 1
     for t_idx, block in enumerate(table_blocks):
@@ -324,6 +322,9 @@ def grade_table_exam(
         ink_energy_map = np.maximum(rel_dark_norm - 0.28, 0.0) ** 1.4
         # 2) Cakupan piksel goresan (sangat peka pada coretan pensil/pulpen sangat tipis)
         ink_cov_map = (rel_dark_norm > 0.32).astype("float32")
+        # 3) Detektor garis horizontal murni untuk mengenali coretan RALAT ('=' atau coretan memanjang)
+        ink_bin = ((rel_dark_norm > 0.30) * 255).astype("uint8")
+        horiz_strokes = cv2.morphologyEx(ink_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (13, 1)))
 
         start_row = 1 if has_header_row else 0
         start_col = 1 if has_no_col else 0
@@ -332,6 +333,8 @@ def grade_table_exam(
         num_table_q = min(rows_per_table, total_questions - q_num + 1)
         raw_energy_matrix = np.zeros((num_table_q, num_options), dtype="float32")
         raw_cov_matrix = np.zeros((num_table_q, num_options), dtype="float32")
+        horiz_matrix = np.zeros((num_table_q, num_options), dtype="float32")
+        width_matrix = np.zeros((num_table_q, num_options), dtype="float32")
         table_cell_boxes = []
 
         for r_off in range(num_table_q):
@@ -346,32 +349,38 @@ def grade_table_exam(
                 x1, x2 = x_lines[c_idx], x_lines[c_idx + 1]
                 cell_w = x2 - x1
                 pad_x = max(4, int(cell_w * 0.18))
+                pad_xh = max(2, int(cell_w * 0.10))
 
                 roi_e = ink_energy_map[y1 + pad_y: y2 - pad_y, x1 + pad_x: x2 - pad_x]
                 roi_c = ink_cov_map[y1 + pad_y: y2 - pad_y, x1 + pad_x: x2 - pad_x]
+                roi_h = horiz_strokes[y1 + pad_y: y2 - pad_y, x1 + pad_xh: x2 - pad_xh]
+                roi_b = ink_bin[y1 + pad_y: y2 - pad_y, x1 + pad_xh: x2 - pad_xh]
 
                 if roi_e.size > 0:
                     raw_energy_matrix[r_off, opt_i] = float(np.mean(roi_e))
                     raw_cov_matrix[r_off, opt_i] = float(np.mean(roi_c))
+                if roi_h.size > 0:
+                    horiz_matrix[r_off, opt_i] = float(np.mean(roi_h > 0))
+                if roi_b.size > 0:
+                    cols_hit = int(np.sum(np.any(roi_b > 0, axis=0)))
+                    width_matrix[r_off, opt_i] = cols_hit / float(max(roi_b.shape[1], 1))
 
                 row_boxes[opt] = (x1, y1, x2, y2)
             table_cell_boxes.append(row_boxes)
 
         # FASE 2: Per-Column Baseline Subtraction (Persentil ke-35 tiap kolom huruf A..E)
-        # Dalam 15 baris, mayoritas sel di tiap kolom adalah kosong (hanya huruf cetak A/B/C/D/E),
-        # sehingga persentil ke-35 merepresentasikan secara eksak ketebalan huruf cetak kolom tersebut!
         col_base_e = np.percentile(raw_energy_matrix, 35, axis=0) if num_table_q >= 4 else np.min(raw_energy_matrix, axis=0)
         col_base_c = np.percentile(raw_cov_matrix, 35, axis=0) if num_table_q >= 4 else np.min(raw_cov_matrix, axis=0)
 
-        # Net Score = kontribusi murni coretan pena siswa di atas huruf cetak kolomnya!
         net_e = np.maximum(raw_energy_matrix - col_base_e[None, :], 0.0)
         net_c = np.maximum(raw_cov_matrix - col_base_c[None, :], 0.0)
-        # Kombinasi berbobot (energi tinta 2.8x + cakupan luas goresan 0.7x)
         net_score_matrix = (net_e * 2.8) + (net_c * 0.7)
 
-        # FASE 3: Keputusan per baris soal + deteksi confidence
+        # FASE 3: Keputusan per baris soal + Detektor Ralat Otomatis ('=') + Confidence
         for r_off in range(num_table_q):
             row_scores = {options[i]: float(net_score_matrix[r_off, i]) for i in range(num_options)}
+            row_horiz = {options[i]: float(horiz_matrix[r_off, i]) for i in range(num_options)}
+            row_width = {options[i]: float(width_matrix[r_off, i]) for i in range(num_options)}
             cell_boxes = table_cell_boxes[r_off]
 
             sorted_opts = sorted(row_scores.items(), key=lambda item: item[1], reverse=True)
@@ -385,14 +394,39 @@ def grade_table_exam(
             is_marked = (top_sc >= min_net_score and delta_top >= min_net_score * 0.75)
 
             is_low_conf = False
+            cancelled_opt = None
+
             if is_marked:
-                # Cek jawaban ganda (2 kotak sama-sama punya net_score tinggi & berdekatan)
-                if second_sc >= double_min_score and second_sc >= top_sc * double_ratio_top:
-                    detected_ans = "DOUBLE"
-                    is_low_conf = True
+                # Cek apakah terdapat 2 kotak yang KEDUANYA jelas terisi pena siswa (indikasi RALAT '=' atau GANDA)
+                if second_sc >= second_mark_thresh and (second_sc - row_med) >= (second_mark_thresh * 0.70):
+                    # Hitung kekuatan ciri RALAT ('=' garis mendatar + lebar coretan + tumpukan tinta)
+                    def cancel_strength(opt_k):
+                        return (
+                            row_horiz[opt_k] * 2.5
+                            + row_width[opt_k] * 0.45
+                            + max(0.0, row_scores[opt_k] - 0.18) * 0.75
+                        )
+
+                    cs_top = cancel_strength(top_opt)
+                    cs_sec = cancel_strength(second_opt)
+
+                    # Jika salah satu kotak JELAS menunjukkan pola ralat ('=' / coretan menumpuk) dibanding kotak satunya:
+                    if cs_top >= cs_sec + 0.045 or (cs_top >= cs_sec * 1.18 and row_horiz[top_opt] > row_horiz[second_opt] + 0.01):
+                        # top_opt adalah kotak yang DIRALAT ('='), maka second_opt adalah JAWABAN SAH!
+                        cancelled_opt = top_opt
+                        detected_ans = second_opt
+                        cancelled_info.append(f"No.{q_num}({cancelled_opt}->{detected_ans})")
+                    elif cs_sec >= cs_top + 0.045 or (cs_sec >= cs_top * 1.18 and row_horiz[second_opt] > row_horiz[top_opt] + 0.01):
+                        # second_opt adalah kotak yang DIRALAT ('='), maka top_opt adalah JAWABAN SAH!
+                        cancelled_opt = second_opt
+                        detected_ans = top_opt
+                        cancelled_info.append(f"No.{q_num}({cancelled_opt}->{detected_ans})")
+                    else:
+                        # Kedua kotak benar-benar disilang setara tanpa ciri ralat jelas -> GANDA (DOUBLE)
+                        detected_ans = "DOUBLE"
+                        is_low_conf = True
                 else:
                     detected_ans = top_opt
-                    # Tandai low_confidence jika margin tipis (coretan sangat samar / ada noda di kotak lain)
                     if top_sc < min_net_score * 1.45 or margin_vs_second < min_margin_ratio:
                         is_low_conf = True
             else:
@@ -415,6 +449,10 @@ def grade_table_exam(
                 pts_src = np.array([[[cx1, cy1], [cx2, cy1], [cx2, cy2], [cx1, cy2]]], dtype="float32")
                 pts_orig = cv2.perspectiveTransform(pts_src, M_inv)[0].astype(np.int32)
                 cv2.polylines(annotated, [pts_orig], isClosed=True, color=color_bgr, thickness=thickness)
+
+            # Jika ada kotak ralat yang diabaikan otomatis, beri tanda kotak abu-abu tipis agar transparan bagi guru
+            if cancelled_opt:
+                draw_cell_on_original(cancelled_opt, (150, 150, 150), 1)
 
             if correct_ans:
                 if detected_ans == correct_ans:
@@ -489,6 +527,7 @@ def grade_table_exam(
         "kosong": num_blank,
         "ganda": num_invalid,
         "low_confidence_qs": low_confidence_qs,
+        "cancelled_info": cancelled_info,
         "jawaban_siswa": student_answers,
         "detail": detailed_scores,
         "identity_crop": identity_crop,

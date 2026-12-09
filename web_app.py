@@ -25,7 +25,7 @@ from generate_ljk import generate_pdf_template, load_settings, DEFAULT_SETTINGS
 from omr_grader import load_template_config, find_corner_markers, calibrate_and_warp, grade_exam
 from omr_table_grader import grade_table_exam
 
-ENGINE_VERSION = "v3.0 (Presisi Tinggi: Grid-Fit + CLAHE + Kalibrasi per Huruf)"
+ENGINE_VERSION = "v4.0 (Presisi Maksimal: Grid-Fit + Kalibrasi Huruf + Auto-Ralat '=')"
 
 app = Flask(__name__)
 app.secret_key = "omr_sma_ykpp_pendopo_secret"
@@ -501,7 +501,8 @@ HTML_TEMPLATE = """
                     <span class="badge bg-success ms-1">Hijau</span> Benar / Kunci &bull;
                     <span class="badge bg-danger ms-1">Merah</span> Salah &bull;
                     <span class="badge bg-warning text-dark ms-1">Kuning</span> Kosong &bull;
-                    <span class="badge ms-1" style="background-color:#9c27b0;">Ungu</span> Ganda (2 silangan) &bull;
+                    <span class="badge ms-1" style="background-color:#9c27b0;">Ungu</span> Ganda &bull;
+                    <span class="badge bg-secondary ms-1">Abu-abu</span> Coretan Ralat (=) Diabaikan &bull;
                     <span class="text-muted"><b>Benar + Salah + Kosong + Ganda = Total Soal</b></span>
                 </div>
                 <div class="table-responsive">
@@ -1035,7 +1036,10 @@ def grade_batch():
             ganda_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "DOUBLE"]
             kosong_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "KOSONG"]
             low_conf_nums = [str(q) for q in result.get("low_confidence_qs", []) if str(q) not in ganda_nums and str(q) not in kosong_nums]
+            ralat_list = result.get("cancelled_info", [])
             catatan_parts = []
+            if ralat_list:
+                catatan_parts.append("Ralat (=): " + ", ".join(ralat_list[:5]) + ("..." if len(ralat_list) > 5 else ""))
             if ganda_nums:
                 catatan_parts.append("Ganda: No." + ",".join(ganda_nums))
             if kosong_nums:
