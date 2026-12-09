@@ -263,18 +263,19 @@ def grade_table_exam(
     target_h = max(500, total_grid_rows * 42)
 
     # Parameter sensitivitas untuk Net Score (setelah baseline huruf cetak A-E dikurangi!)
+    # v5.0: lebih peka terhadap coretan 1 garis tipis ('/', 'v') & deteksi 2 kotak terisi agar ralat '=' & ganda tidak terlewat
     if sensitivity == "high":
-        min_net_score = 0.032
-        min_margin_ratio = 1.28
-        second_mark_thresh = 0.085
+        min_net_score = 0.026
+        min_margin_ratio = 1.25
+        second_mark_thresh = 0.048
     elif sensitivity == "strict":
-        min_net_score = 0.065
-        min_margin_ratio = 1.50
-        second_mark_thresh = 0.110
+        min_net_score = 0.058
+        min_margin_ratio = 1.48
+        second_mark_thresh = 0.085
     else:  # normal
-        min_net_score = 0.045
-        min_margin_ratio = 1.38
-        second_mark_thresh = 0.095
+        min_net_score = 0.038
+        min_margin_ratio = 1.35
+        second_mark_thresh = 0.065
 
     q_num = 1
     for t_idx, block in enumerate(table_blocks):
@@ -397,32 +398,40 @@ def grade_table_exam(
             cancelled_opt = None
 
             if is_marked:
-                # Cek apakah terdapat 2 kotak yang KEDUANYA jelas terisi pena siswa (indikasi RALAT '=' atau GANDA)
-                if second_sc >= second_mark_thresh and (second_sc - row_med) >= (second_mark_thresh * 0.70):
-                    # Hitung kekuatan ciri RALAT ('=' garis mendatar + lebar coretan + tumpukan tinta)
+                # Cek apakah terdapat 2 kotak yang KEDUANYA jelas terisi coretan pena siswa (RALAT '=' atau GANDA)
+                # Menggunakan ambang sensitif (second_mark_thresh = 0.048) agar 1 garis tipis '/' pun tertangkap!
+                if second_sc >= second_mark_thresh and (second_sc - row_med) >= (second_mark_thresh * 0.65):
+                    # Hitung kekuatan ciri RALAT ('=' garis mendatar panjang + pelebaran horizontal + tumpukan tinta tebal)
                     def cancel_strength(opt_k):
                         return (
-                            row_horiz[opt_k] * 2.5
+                            row_horiz[opt_k] * 2.8
                             + row_width[opt_k] * 0.45
-                            + max(0.0, row_scores[opt_k] - 0.18) * 0.75
+                            + max(0.0, row_scores[opt_k] - 0.18) * 0.85
                         )
 
                     cs_top = cancel_strength(top_opt)
                     cs_sec = cancel_strength(second_opt)
 
-                    # Jika salah satu kotak JELAS menunjukkan pola ralat ('=' / coretan menumpuk) dibanding kotak satunya:
-                    if cs_top >= cs_sec + 0.045 or (cs_top >= cs_sec * 1.18 and row_horiz[top_opt] > row_horiz[second_opt] + 0.01):
-                        # top_opt adalah kotak yang DIRALAT ('='), maka second_opt adalah JAWABAN SAH!
+                    # Syarat TEGAS suatu kotak dianggap RALAT ('=' atau dicoret tebal berulang):
+                    # Salah satu kotak harus nyata-nyata lebih "horizontal/menumpuk" daripada kotak satunya
+                    # (horiz >= 0.055 atau selisih cancel_strength tegas >= 0.085)
+                    def is_clear_cancel(cand_opt, other_opt, cs_cand, cs_other):
+                        horiz_dom = (row_horiz[cand_opt] >= 0.055 and row_horiz[cand_opt] >= row_horiz[other_opt] * 1.35)
+                        heavy_dom = (row_scores[cand_opt] >= 0.24 and row_scores[cand_opt] >= row_scores[other_opt] * 1.45 and row_width[cand_opt] >= row_width[other_opt] + 0.05)
+                        strong_cs = (cs_cand >= cs_other + 0.085 and (row_horiz[cand_opt] > row_horiz[other_opt] + 0.015 or row_width[cand_opt] > row_width[other_opt] + 0.08))
+                        return horiz_dom or heavy_dom or strong_cs
+
+                    if is_clear_cancel(top_opt, second_opt, cs_top, cs_sec):
                         cancelled_opt = top_opt
                         detected_ans = second_opt
                         cancelled_info.append(f"No.{q_num}({cancelled_opt}->{detected_ans})")
-                    elif cs_sec >= cs_top + 0.045 or (cs_sec >= cs_top * 1.18 and row_horiz[second_opt] > row_horiz[top_opt] + 0.01):
-                        # second_opt adalah kotak yang DIRALAT ('='), maka top_opt adalah JAWABAN SAH!
+                    elif is_clear_cancel(second_opt, top_opt, cs_sec, cs_top):
                         cancelled_opt = second_opt
                         detected_ans = top_opt
                         cancelled_info.append(f"No.{q_num}({cancelled_opt}->{detected_ans})")
                     else:
-                        # Kedua kotak benar-benar disilang setara tanpa ciri ralat jelas -> GANDA (DOUBLE)
+                        # Ada 2 kotak yang dicoret siswa (misal dua-duanya '/' atau 'X') tanpa tanda ralat '=' yang jelas:
+                        # JANGAN menebak lalu menyalahkan siswa — tandai GANDA agar guru memverifikasi 1-klik!
                         detected_ans = "DOUBLE"
                         is_low_conf = True
                 else:
@@ -431,7 +440,7 @@ def grade_table_exam(
                         is_low_conf = True
             else:
                 detected_ans = "KOSONG"
-                if top_sc >= min_net_score * 0.65:
+                if top_sc >= min_net_score * 0.60:
                     is_low_conf = True
 
             if is_low_conf:
@@ -498,10 +507,14 @@ def grade_table_exam(
     bio_x2 = min(img_w, int(max_x + 15))
     identity_crop = image[bio_y1:bio_y2, bio_x1:bio_x2].copy()
 
-    # 3. Crop Otomatis Area Uraian/Essay
+    # 3. Crop Otomatis Area Uraian/Essay & Crop Area Tabel PG (untuk zoom verifikasi cepat guru)
     essay_y1 = min(img_h - 10, int(max_y + 8))
     essay_y2 = min(img_h, int(max_y + table_h_avg * 2.2))
     essay_crop = image[essay_y1:essay_y2, bio_x1:bio_x2].copy()
+
+    tbl_y1 = max(0, int(min_y - 12))
+    tbl_y2 = min(img_h, int(max_y + 12))
+    table_annotated_crop = annotated[tbl_y1:tbl_y2, bio_x1:bio_x2].copy()
 
     # 4. Hitung Skor Akhir Pilihan Ganda
     if points_per_question is not None and points_per_question > 0:
@@ -532,5 +545,6 @@ def grade_table_exam(
         "detail": detailed_scores,
         "identity_crop": identity_crop,
         "essay_crop": essay_crop,
+        "table_crop": table_annotated_crop,
         "annotated_image": annotated
     }

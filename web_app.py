@@ -16,7 +16,7 @@ import gc
 import json
 import glob
 import shutil
-from flask import Flask, request, render_template_string, send_file, redirect, url_for, flash
+from flask import Flask, request, render_template_string, send_file, redirect, url_for, flash, jsonify
 import cv2
 import numpy as np
 import pandas as pd
@@ -25,7 +25,8 @@ from generate_ljk import generate_pdf_template, load_settings, DEFAULT_SETTINGS
 from omr_grader import load_template_config, find_corner_markers, calibrate_and_warp, grade_exam
 from omr_table_grader import grade_table_exam
 
-ENGINE_VERSION = "v4.0 (Presisi Maksimal: Grid-Fit + Kalibrasi Huruf + Auto-Ralat '=')"
+ENGINE_VERSION = "v5.0 (Grid-Fit + Kalibrasi Huruf + Auto-Ralat '=' + Verifikasi 1-Klik)"
+BATCH_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hasil_koreksi", "last_batch_state.json")
 
 app = Flask(__name__)
 app.secret_key = "omr_sma_ykpp_pendopo_secret"
@@ -524,24 +525,22 @@ HTML_TEMPLATE = """
                         </thead>
                         <tbody>
                             {% for r in rekap_results %}
-                            <tr>
+                            <tr id="row-student-{{ loop.index0 }}">
                                 <td>{{ loop.index }}</td>
                                 <td>
                                     <div class="fw-bold">{{ r['Nama File'] }}</div>
-                                    {% if r.get('Catatan Cek') %}
-                                    <div class="small text-warning-emphasis">{{ r['Catatan Cek'] }}</div>
-                                    {% endif %}
+                                    <div class="small text-warning-emphasis" id="note-student-{{ loop.index0 }}">{{ r.get('Catatan Cek', '') }}</div>
                                     {% if r.get('Keterangan') %}
                                     <div class="small text-danger">{{ r['Keterangan'] }}</div>
                                     {% endif %}
                                 </td>
                                 <td><span class="badge bg-secondary">{{ r.get('Format LJK', 'A4') }}</span></td>
-                                <td><span class="badge bg-primary fs-6">{{ r['Nilai Akhir'] }}</span></td>
-                                <td class="text-success fw-bold">{{ r['Benar'] }}</td>
-                                <td class="text-danger fw-bold">{{ r['Salah'] }}</td>
-                                <td class="text-muted fw-bold">{{ r['Kosong'] }}</td>
-                                <td class="fw-bold" style="color:#9c27b0;">{{ r.get('Ganda', 0) }}</td>
-                                <td class="small text-dark fw-bold">{{ r.get('Total Soal', r['Benar'] + r['Salah'] + r['Kosong'] + r.get('Ganda', 0)) }}</td>
+                                <td><span class="badge bg-primary fs-6" id="score-student-{{ loop.index0 }}">{{ r['Nilai Akhir'] }}</span></td>
+                                <td class="text-success fw-bold" id="benar-student-{{ loop.index0 }}">{{ r['Benar'] }}</td>
+                                <td class="text-danger fw-bold" id="salah-student-{{ loop.index0 }}">{{ r['Salah'] }}</td>
+                                <td class="text-muted fw-bold" id="kosong-student-{{ loop.index0 }}">{{ r['Kosong'] }}</td>
+                                <td class="fw-bold" style="color:#9c27b0;" id="ganda-student-{{ loop.index0 }}">{{ r.get('Ganda', 0) }}</td>
+                                <td class="small text-dark fw-bold" id="total-student-{{ loop.index0 }}">{{ r.get('Total Soal', r['Benar'] + r['Salah'] + r['Kosong'] + r.get('Ganda', 0)) }}</td>
                                 <td>
                                     {% if r.get('id_crop_url') %}
                                     <a href="{{ r['id_crop_url'] }}" target="_blank">
@@ -553,6 +552,9 @@ HTML_TEMPLATE = """
                                 </td>
                                 <td>
                                     {% if r.get('annotated_url') %}
+                                    <button type="button" class="btn btn-sm {% if r.get('Ganda', 0) > 0 or r.get('Kosong', 0) > 0 or r.get('Catatan Cek') %}btn-warning fw-bold{% else %}btn-outline-dark{% endif %} mb-1" onclick="openVerifyModal({{ loop.index0 }})">
+                                        <i class="bi bi-pencil-square"></i> Cek / Edit Cepat
+                                    </button>
                                     <a href="{{ r['annotated_url'] }}" target="_blank" class="btn btn-sm btn-outline-primary mb-1">
                                         <i class="bi bi-eye"></i> Hasil Koreksi
                                     </a>
@@ -567,6 +569,43 @@ HTML_TEMPLATE = """
                             {% endfor %}
                         </tbody>
                     </table>
+                </div>
+
+                <!-- MODAL VERIFIKASI & KOREKSI CEPAT 1-KLIK -->
+                <div class="modal fade" id="verifyModal" tabindex="-1" aria-hidden="true">
+                    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+                        <div class="modal-content">
+                            <div class="modal-header bg-dark text-white">
+                                <h5 class="modal-title"><i class="bi bi-shield-check text-warning me-2"></i>Verifikasi &amp; Koreksi Cepat: <span id="modalStudentName"></span></h5>
+                                <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                            </div>
+                            <div class="modal-body">
+                                <div class="row g-3">
+                                    <div class="col-lg-6 text-center">
+                                        <div class="small text-muted mb-1 fw-bold">Zoom Foto Tabel LJK Siswa (Cocokkan dengan Pilihan di Sebelah Kanan):</div>
+                                        <img id="modalTableImg" src="" class="img-fluid border rounded shadow-sm" style="max-height: 580px;" alt="Tabel LJK">
+                                        <div class="mt-2 small text-secondary" id="modalStudentNotes"></div>
+                                    </div>
+                                    <div class="col-lg-6">
+                                        <div class="d-flex justify-content-between align-items-center mb-2">
+                                            <span class="fw-bold text-primary">Rincian Jawaban Terbaca vs Kunci Jawaban</span>
+                                            <span class="badge bg-info text-dark">Ubah nomor jika perlu, lalu klik Simpan</span>
+                                        </div>
+                                        <div id="modalAnswersGrid" class="row g-2"></div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="modal-footer justify-content-between">
+                                <div id="modalSaveStatus" class="small fw-bold text-success"></div>
+                                <div>
+                                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Tutup</button>
+                                    <button type="button" class="btn btn-success fw-bold px-4" onclick="saveVerifiedAnswers()">
+                                        <i class="bi bi-check-circle me-1"></i> Simpan &amp; Hitung Ulang Nilai + Excel
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
                 {% endif %}
             </div>
@@ -683,6 +722,96 @@ document.addEventListener('DOMContentLoaded', function() {
     toggleScoringInput();
     updateKeyCount();
 });
+
+let currentVerifyIdx = -1;
+let verifyModalInstance = null;
+
+async function openVerifyModal(idx) {
+    currentVerifyIdx = idx;
+    const statusEl = document.getElementById('modalSaveStatus');
+    if (statusEl) statusEl.textContent = '';
+
+    try {
+        const resp = await fetch('/get-student-detail/' + idx);
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            alert('Gagal memuat detail siswa: ' + (data.error || resp.status));
+            return;
+        }
+        document.getElementById('modalStudentName').textContent = data.filename + ' (Skor saat ini: ' + data.score + ')';
+        document.getElementById('modalTableImg').src = data.table_crop_url || data.annotated_url || '';
+        document.getElementById('modalStudentNotes').textContent = data.notes || 'Semua jawaban terbaca jelas.';
+
+        const grid = document.getElementById('modalAnswersGrid');
+        grid.innerHTML = '';
+        const optsList = ['A', 'B', 'C', 'D', 'E', 'KOSONG', 'DOUBLE'];
+        for (let q = 1; q <= data.total_questions; q++) {
+            const ans = data.answers[String(q)] || 'KOSONG';
+            const key = data.answer_key[String(q)] || '-';
+            const isMatch = (ans === key);
+            const isWarn = (ans === 'DOUBLE' || ans === 'KOSONG');
+            const bgClass = isMatch ? 'border-success bg-success-subtle' : (isWarn ? 'border-warning bg-warning-subtle' : 'border-danger bg-danger-subtle');
+
+            const col = document.createElement('div');
+            col.className = 'col-6 col-md-4';
+            let optionsHtml = optsList.map(o => `<option value="${o}" ${o === ans ? 'selected' : ''}>${o}</option>`).join('');
+            col.innerHTML = `
+                <div class="p-2 border rounded ${bgClass}">
+                    <div class="d-flex justify-content-between small fw-bold mb-1">
+                        <span>No. ${q}</span>
+                        <span class="text-secondary">Kunci: ${key}</span>
+                    </div>
+                    <select class="form-select form-select-sm fw-bold verify-ans-select" data-q="${q}">
+                        ${optionsHtml}
+                    </select>
+                </div>
+            `;
+            grid.appendChild(col);
+        }
+
+        const modalEl = document.getElementById('verifyModal');
+        verifyModalInstance = bootstrap.Modal.getOrCreateInstance(modalEl);
+        verifyModalInstance.show();
+    } catch (e) {
+        alert('Error memuat modal verifikasi: ' + e);
+    }
+}
+
+async function saveVerifiedAnswers() {
+    if (currentVerifyIdx < 0) return;
+    const statusEl = document.getElementById('modalSaveStatus');
+    statusEl.textContent = 'Menyimpan & menghitung ulang...';
+
+    const updated = {};
+    document.querySelectorAll('.verify-ans-select').forEach(sel => {
+        updated[sel.getAttribute('data-q')] = sel.value;
+    });
+
+    try {
+        const resp = await fetch('/update-student-answers/' + currentVerifyIdx, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ answers: updated })
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            statusEl.textContent = 'Gagal menyimpan: ' + (data.error || resp.status);
+            return;
+        }
+        // Perbarui tampilan baris tabel langsung di layar
+        document.getElementById('score-student-' + currentVerifyIdx).textContent = data.score;
+        document.getElementById('benar-student-' + currentVerifyIdx).textContent = data.benar;
+        document.getElementById('salah-student-' + currentVerifyIdx).textContent = data.salah;
+        document.getElementById('kosong-student-' + currentVerifyIdx).textContent = data.kosong;
+        document.getElementById('ganda-student-' + currentVerifyIdx).textContent = data.ganda;
+        document.getElementById('total-student-' + currentVerifyIdx).textContent = data.total_label;
+        document.getElementById('note-student-' + currentVerifyIdx).textContent = data.notes;
+        document.getElementById('modalStudentName').textContent = data.filename + ' (Skor baru: ' + data.score + ')';
+        statusEl.textContent = '✓ Tersimpan! Skor baru: ' + data.score + ' (Benar: ' + data.benar + ') & Excel diperbarui.';
+    } catch (e) {
+        statusEl.textContent = 'Error menyimpan: ' + e;
+    }
+}
 </script>
 </body>
 </html>
@@ -1033,6 +1162,12 @@ def grade_batch():
                 cv2.imwrite(os.path.join(essay_dir, essay_name), result["essay_crop"], [cv2.IMWRITE_JPEG_QUALITY, 82])
                 essay_url = f"/essay-crop/{essay_name}"
 
+            table_crop_url = None
+            if "table_crop" in result and result["table_crop"] is not None and result["table_crop"].size > 0:
+                tbl_name = f"tbl_{unique_prefix}.jpg"
+                cv2.imwrite(os.path.join(OUTPUT_FOLDER, tbl_name), result["table_crop"], [cv2.IMWRITE_JPEG_QUALITY, 88])
+                table_crop_url = f"/annotated-img/{tbl_name}"
+
             ganda_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "DOUBLE"]
             kosong_nums = [str(q) for q in range(1, active_total_q + 1) if result["jawaban_siswa"].get(q) == "KOSONG"]
             low_conf_nums = [str(q) for q in result.get("low_confidence_qs", []) if str(q) not in ganda_nums and str(q) not in kosong_nums]
@@ -1061,7 +1196,9 @@ def grade_batch():
                 "Catatan Cek": " | ".join(catatan_parts),
                 "id_crop_url": f"/id-crop/{id_crop_name}",
                 "annotated_url": f"/annotated-img/{ann_name}",
-                "essay_crop_url": essay_url
+                "table_crop_url": table_crop_url,
+                "essay_crop_url": essay_url,
+                "_raw_answers": {str(q): result["jawaban_siswa"].get(q, "KOSONG") for q in range(1, active_total_q + 1)}
             }
             for q_num in range(1, active_total_q + 1):
                 ans = result["jawaban_siswa"].get(q_num, "-")
@@ -1081,15 +1218,14 @@ def grade_batch():
                 "Benar": 0,
                 "Salah": 0,
                 "Kosong": 0,
-                "Keterangan": str(e)
+                "Ganda": 0,
+                "Total Soal": f"0/{active_total_q}",
+                "Keterangan": str(e),
+                "_raw_answers": {}
             })
 
     if rekap_data:
-        df = pd.DataFrame(rekap_data)
-        drop_cols = [c for c in ["id_crop_url", "annotated_url", "essay_crop_url"] if c in df.columns]
-        if drop_cols:
-            df = df.drop(columns=drop_cols)
-        df.to_excel(os.path.join(OUTPUT_FOLDER, "REKAP_NILAI_UJIAN.xlsx"), index=False)
+        _save_batch_state_and_excel(rekap_data, answer_key, active_total_q, scoring_mode, points_val)
 
     scoring_info = f"{raw_points} poin/soal" if scoring_mode == "per_soal" else "skala 0-100"
     flash(f"Berhasil mengoreksi {len(rekap_data)} lembar ujian ({format_label}, {len(answer_key)} kunci, {scoring_info})!", "success")
@@ -1109,6 +1245,124 @@ def grade_batch():
         last_sensitivity=sensitivity,
         engine_version=ENGINE_VERSION
     )
+
+def _save_batch_state_and_excel(rekap_data, answer_key, total_q, scoring_mode, points_val):
+    """Menyimpan state batch ke JSON (untuk Verifikasi/Edit 1-Klik) & menulis ulang Excel."""
+    state = {
+        "total_questions": total_q,
+        "scoring_mode": scoring_mode,
+        "points_val": points_val,
+        "answer_key": {str(k): v for k, v in answer_key.items()},
+        "students": rekap_data
+    }
+    with open(BATCH_STATE_FILE, "w", encoding="utf-8") as sf:
+        json.dump(state, sf, indent=2)
+
+    df = pd.DataFrame(rekap_data)
+    drop_cols = [c for c in ["id_crop_url", "annotated_url", "table_crop_url", "essay_crop_url", "_raw_answers"] if c in df.columns]
+    if drop_cols:
+        df = df.drop(columns=drop_cols)
+    df.to_excel(os.path.join(OUTPUT_FOLDER, "REKAP_NILAI_UJIAN.xlsx"), index=False)
+
+
+@app.route("/get-student-detail/<int:student_idx>")
+def get_student_detail(student_idx):
+    if not os.path.exists(BATCH_STATE_FILE):
+        return jsonify({"error": "Belum ada data koreksi terbaru."}), 404
+    with open(BATCH_STATE_FILE, "r", encoding="utf-8") as sf:
+        state = json.load(sf)
+    students = state.get("students", [])
+    if student_idx < 0 or student_idx >= len(students):
+        return jsonify({"error": "Indeks siswa tidak valid."}), 404
+    st = students[student_idx]
+    return jsonify({
+        "filename": st.get("Nama File", ""),
+        "score": st.get("Nilai Akhir", 0),
+        "total_questions": state.get("total_questions", 30),
+        "answer_key": state.get("answer_key", {}),
+        "answers": st.get("_raw_answers", {}),
+        "annotated_url": st.get("annotated_url"),
+        "table_crop_url": st.get("table_crop_url"),
+        "notes": st.get("Catatan Cek", "")
+    })
+
+
+@app.route("/update-student-answers/<int:student_idx>", methods=["POST"])
+def update_student_answers(student_idx):
+    if not os.path.exists(BATCH_STATE_FILE):
+        return jsonify({"error": "Belum ada data koreksi terbaru."}), 404
+    with open(BATCH_STATE_FILE, "r", encoding="utf-8") as sf:
+        state = json.load(sf)
+    students = state.get("students", [])
+    if student_idx < 0 or student_idx >= len(students):
+        return jsonify({"error": "Indeks siswa tidak valid."}), 404
+
+    payload = request.get_json(silent=True) or {}
+    new_ans = payload.get("answers", {})
+    total_q = int(state.get("total_questions", 30))
+    answer_key = state.get("answer_key", {})
+    scoring_mode = state.get("scoring_mode", "per_soal")
+    points_val = state.get("points_val")
+
+    st = students[student_idx]
+    benar, salah, kosong, ganda = 0, 0, 0, 0
+    ganda_nums, kosong_nums = [], []
+    clean_answers = {}
+
+    for q in range(1, total_q + 1):
+        qs = str(q)
+        ans = str(new_ans.get(qs, st.get("_raw_answers", {}).get(qs, "KOSONG"))).upper().strip()
+        clean_answers[qs] = ans
+        kunci = answer_key.get(qs)
+        is_ok = False
+        if ans == "KOSONG":
+            kosong += 1
+            kosong_nums.append(qs)
+        elif ans == "DOUBLE":
+            ganda += 1
+            ganda_nums.append(qs)
+        elif kunci and ans == kunci:
+            benar += 1
+            is_ok = True
+        else:
+            salah += 1
+        st[f"No_{q:02d}"] = f"{ans} ({'V' if is_ok else 'X'})"
+
+    if scoring_mode == "per_soal" and points_val:
+        score = round(benar * float(points_val), 2)
+    else:
+        score = round((benar / float(total_q)) * 100.0, 2) if total_q > 0 else 0.0
+
+    total_checked = benar + salah + kosong + ganda
+    notes = ["Diverifikasi Manual"]
+    if ganda_nums:
+        notes.append("Ganda: No." + ",".join(ganda_nums))
+    if kosong_nums:
+        notes.append("Kosong: No." + ",".join(kosong_nums[:8]))
+    notes_str = " | ".join(notes)
+
+    st["Nilai Akhir"] = score
+    st["Benar"] = benar
+    st["Salah"] = salah
+    st["Kosong"] = kosong
+    st["Ganda"] = ganda
+    st["Total Soal"] = f"{total_checked}/{total_q}"
+    st["Catatan Cek"] = notes_str
+    st["_raw_answers"] = clean_answers
+
+    _save_batch_state_and_excel(students, {int(k): v for k, v in answer_key.items()}, total_q, scoring_mode, points_val)
+
+    return jsonify({
+        "filename": st.get("Nama File", ""),
+        "score": score,
+        "benar": benar,
+        "salah": salah,
+        "kosong": kosong,
+        "ganda": ganda,
+        "total_label": f"{total_checked}/{total_q}",
+        "notes": notes_str
+    })
+
 
 @app.route("/download-excel")
 def download_excel():
